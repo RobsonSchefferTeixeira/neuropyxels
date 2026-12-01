@@ -2134,9 +2134,10 @@ class TraceViewWidget(QWidget):
             print(f"[CSD] CH{channel}: non-positive spacing ({spacing_um})")
             return None
 
-        csd = (above_raw.astype(np.float64)
+        csd = -1*(above_raw.astype(np.float64)
                - 2.0 * basis.astype(np.float64)
                + below_raw.astype(np.float64)) / (spacing_um ** 2)
+        
         return csd
 
     def _show_channel_mode_menu(self, channel: int, global_pos):
