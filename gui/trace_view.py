@@ -70,7 +70,7 @@ from matplotlib import colormaps
 from core.colormaps import COLORMAP_NAMES, resolve_name, get_matplotlib_colormap
 
 from gui.channel_options_panel import ChannelOptionsPanel, ChannelOptions
-from core.phase_amplitude import PhaseAmplitudeAnalyzer
+from core.csd import CSDComputer
 
 # Default colors for the three per-channel display signals. The 'raw'
 # mode uses each channel's own color (default_trace_color or a
@@ -95,10 +95,7 @@ ROW_BUTTON_BORDER = QColor("#4a4a4a")
 ROW_BUTTON_BORDER_HOVER = QColor("#5a9fff")
 ROW_BUTTON_GLYPH = QColor("#e8e8e8")
 
-# Maximum allowed depth gap between a channel and a CSD neighbor.
-# Comfortably above the densest Neuropixels pitch (~15 µm), well below
-# any accidental cross-shank grouping.
-MAX_CSD_NEIGHBOR_GAP_UM = 60.0
+
 
 
 class TraceControlPanel(QWidget):
@@ -825,7 +822,7 @@ class TraceViewWidget(QWidget):
         self._channel_options_panel_channel: int | None = None
         self._global_filter_enabled = False
         self._probe_data: dict | None = None
-        self._csd_analyzer: PhaseAmplitudeAnalyzer | None = None
+        self._csd_computer: CSDComputer | None = None
 
         self._channel_coord_labels: dict[int, "QLabel"] = {}
         self._channel_buttons: dict[int, "QPushButton"] = {}
@@ -890,9 +887,6 @@ class TraceViewWidget(QWidget):
         # PER-CHANNEL display overrides.
         self.channel_display_modes: dict[int, dict[str, bool]] = {}
 
-        # CSD neighbor table (per-probe, lazily built).
-        self._csd_neighbors: dict[int, tuple] = {}
-        self._csd_neighbor_table_valid = False
 
         self.animation_enabled = False
         self.animation_speed = 100
@@ -1919,8 +1913,9 @@ class TraceViewWidget(QWidget):
                     "ids": [shanks[c] for c in channels],
                 },
             }
-            self._csd_analyzer = None  # invalidate cache
+            self._csd_computer = CSDComputer(self._probe_data)
 
+            
     def _xcoord_of(self, channel: int) -> float | None:
         """Return the x-coordinate for a channel, or None if unknown."""
         return self.channel_xcoords.get(channel)
