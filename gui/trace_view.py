@@ -1850,13 +1850,12 @@ class TraceViewWidget(QWidget):
         if not opts.show_csd:
             self._channel_options_panel.set_csd_status("", "info")
             return
-        analyzer = self._get_csd_analyzer()
-        if analyzer is None:
+        if self._csd_computer is None:
             self._channel_options_panel.set_csd_status(
                 "Probe geometry not available for CSD.", "warning"
             )
             return
-        check = analyzer.check_csd_availability_distance(channel, opts.csd_distance)
+        check = self._csd_computer.is_available(channel, opts.csd_distance)
         if check.get("available"):
             self._channel_options_panel.set_csd_status(check["message"], "ok")
         else:
@@ -1866,7 +1865,6 @@ class TraceViewWidget(QWidget):
     def set_channel_depths(self, depths: dict[int, float]):
         self.channel_depths = depths
         self._sort_channels_by_depth()
-        self._csd_neighbor_table_valid = False
         self._invalidate_cache()
         self.update()
 
@@ -1874,7 +1872,6 @@ class TraceViewWidget(QWidget):
         """Set the shank id for each channel. Needed for CSD neighbor
         lookup -- CSD is always within a shank, never across."""
         self.channel_shanks = dict(shank_map)
-        self._csd_neighbor_table_valid = False
         self._invalidate_cache()
 
     def set_channel_xcoords(self, x_map: dict[int, float]):
@@ -1884,7 +1881,6 @@ class TraceViewWidget(QWidget):
         (different x). The Laplacian only needs ONE channel per depth
         level, so we pick the one laterally closest to the center."""
         self.channel_xcoords = dict(x_map)
-        self._csd_neighbor_table_valid = False
         self._invalidate_cache()
 
     def set_full_probe_geometry(self, depths, shanks, xcoords):
@@ -1915,7 +1911,7 @@ class TraceViewWidget(QWidget):
             }
             self._csd_computer = CSDComputer(self._probe_data)
 
-            
+
     def _xcoord_of(self, channel: int) -> float | None:
         """Return the x-coordinate for a channel, or None if unknown."""
         return self.channel_xcoords.get(channel)
@@ -1933,207 +1929,8 @@ class TraceViewWidget(QWidget):
     # Per-channel display modes
     # ------------------------------------------------------------------
 
-
-
     def _modes_for(self, channel: int) -> dict[str, bool]:
         return self.channel_display_modes.get(channel, {'raw': True, 'filtered': False, 'csd': False})
-
-    def _ensure_csd_neighbor_table(self):
-        """Build the channel -> (above, below, dist_above, dist_below)
-        table once per probe, from the FULL probe geometry.
-
-        Rules that matter for correctness:
-          - Neighbors are looked up in full_probe_*, NOT in
-            channel_depths. channel_depths only contains the channels
-            the user has SELECTED for display; using it would make a
-            channel's "neighbor" be whatever displayed channel happens
-            to be next in y, which is almost never the physically
-            adjacent electrode.
-          - Neighbors are ALWAYS within the same shank. Never across.
-          - A neighbor must be at a STRICTLY DIFFERENT depth (y). Two
-            electrodes at the same y on the same shank (different x)
-            are LATERAL neighbors and must NOT be used as the above
-            or below term of a depth Laplacian.
-          - Among the strictly-different-depth candidates, "above" is
-            the next distinct y level above; "below" is the next
-            distinct y level below.
-          - When a depth level contains multiple channels (same-y
-            siblings), the one laterally closest in x to the center
-            channel is chosen, minimizing lateral offset in the
-            estimator.
-          - A neighbor must be within MAX_CSD_NEIGHBOR_GAP_UM; beyond
-            that the Laplacian is meaningless and the neighbor is
-            dropped.
-          - The topmost and bottommost channel of each shank (after
-            skipping same-y siblings) get (None, below) and
-            (above, None) respectively, and can't produce a CSD.
-        """
-        if self._csd_neighbor_table_valid:
-            return
-
-        self._csd_neighbors = {}
-
-        depths = self.full_probe_depths
-        shanks = self.full_probe_shanks
-        xcoords = self.full_probe_xcoords
-
-        if not depths:
-            self._csd_neighbor_table_valid = True
-            return
-
-        # The shank map MUST cover every channel that has depth info.
-        missing_shanks = [ch for ch in depths if ch not in shanks]
-        if missing_shanks:
-            if not getattr(self, '_csd_warned_shank_map', False):
-                print(
-                    f"[CSD] full_probe_shanks is missing {len(missing_shanks)} "
-                    f"channel(s) that have depth info -- refusing to build "
-                    f"a neighbor table from incomplete geometry. "
-                    f"First few missing: {missing_shanks[:5]}. "
-                    f"Call set_full_probe_geometry() with the FULL probe map."
-                )
-                self._csd_warned_shank_map = True
-            self._csd_neighbor_table_valid = True
-            return
-
-        # Group channels by shank.
-        by_shank: dict[int, list[tuple[int, float]]] = {}
-        for ch, y in depths.items():
-            s = int(shanks.get(ch, 0))
-            by_shank.setdefault(s, []).append((ch, float(y)))
-
-        for shank, items in by_shank.items():
-            # Sort by depth ascending (y increases toward the brain
-            # surface in this codebase).
-            items.sort(key=lambda cv: cv[1])
-
-            # Distinct y-values on this shank, sorted ascending. We
-            # index into this list -- not into `items` -- so same-y
-            # siblings collapse to a single depth level.
-            distinct_y = sorted(set(y for _, y in items))
-
-            # Channels grouped by depth level.
-            chans_at_y: dict[float, list[int]] = {}
-            for ch, y in items:
-                chans_at_y.setdefault(y, []).append(ch)
-
-            for ch, y in items:
-                above_ch = above_dist = None
-                below_ch = below_dist = None
-
-                try:
-                    y_idx = distinct_y.index(y)
-                except ValueError:
-                    self._csd_neighbors[ch] = (None, None, None, None)
-                    continue
-
-                # ---- above: next distinct depth level up ----
-                if y_idx + 1 < len(distinct_y):
-                    cand_y = distinct_y[y_idx + 1]
-                    gap = cand_y - y
-                    if 0 < gap <= MAX_CSD_NEIGHBOR_GAP_UM:
-                        candidates = chans_at_y[cand_y]
-                        if len(candidates) == 1:
-                            above_ch = candidates[0]
-                        else:
-                            center_x = xcoords.get(ch)
-                            if center_x is None:
-                                above_ch = candidates[0]
-                            else:
-                                above_ch = min(
-                                    candidates,
-                                    key=lambda c: abs((xcoords.get(c, center_x)) - center_x),
-                                )
-                        above_dist = gap
-
-                # ---- below: next distinct depth level down ----
-                if y_idx - 1 >= 0:
-                    cand_y = distinct_y[y_idx - 1]
-                    gap = y - cand_y
-                    if 0 < gap <= MAX_CSD_NEIGHBOR_GAP_UM:
-                        candidates = chans_at_y[cand_y]
-                        if len(candidates) == 1:
-                            below_ch = candidates[0]
-                        else:
-                            center_x = xcoords.get(ch)
-                            if center_x is None:
-                                below_ch = candidates[0]
-                            else:
-                                below_ch = min(
-                                    candidates,
-                                    key=lambda c: abs((xcoords.get(c, center_x)) - center_x),
-                                )
-                        below_dist = gap
-
-                self._csd_neighbors[ch] = (above_ch, below_ch, above_dist, below_dist)
-
-        self._csd_neighbor_table_valid = True
-
-    def _compute_csd_for_channel(self, channel: int, basis: np.ndarray) -> np.ndarray | None:
-        """3-point Laplacian CSD for `channel`, computed from RAW
-        traces of the channel and its two nearest same-shank
-        neighbors. `basis` is the raw trace of `channel` itself, so we
-        don't re-fetch it. Never uses the global filter -- CSD is one
-        of the three alternative signals.
-
-        Every failure path prints a one-line diagnostic (once per
-        unique reason) rather than silently returning None -- the
-        most common reason CSD "doesn't plot" is that
-        set_channel_shanks() was never called on this view, so the
-        neighbor table can't be built correctly.
-        """
-        self._ensure_csd_neighbor_table()
-
-        pair = self._csd_neighbors.get(channel)
-        if pair is None:
-            if not getattr(self, '_csd_warned_no_table', False):
-                print(
-                    f"[CSD] No neighbor-table entry for channel {channel}. "
-                    f"channel_depths has {len(self.channel_depths)} entries, "
-                    f"channel_shanks has {len(self.channel_shanks)} entries. "
-                    f"Both must cover the FULL probe (not just selected channels), "
-                    f"and set_channel_shanks() must have been called -- "
-                    f"see MainWindow._on_channels_selected."
-                )
-                self._csd_warned_no_table = True
-            return None
-
-        above_ch, below_ch, above_dist, below_dist = pair
-        if above_ch is None or below_ch is None:
-            # Edge channel, or a channel whose neighbor gap exceeded
-            # the sanity threshold. A 3-point Laplacian is undefined
-            # without both terms, so CSD simply cannot be computed
-            # here. This is normal and expected for the topmost and
-            # bottommost channel of every shank, and for any channel
-            # bordering a gap in the probe.
-            return None
-
-        end_time = self.start_time + self.window_duration
-        try:
-            above_raw = self.engine.get_channel_data(above_ch, self.start_time, end_time)
-            below_raw = self.engine.get_channel_data(below_ch, self.start_time, end_time)
-        except Exception as e:
-            print(f"[CSD] CH{channel}: neighbor fetch failed: {e}")
-            return None
-
-        n = len(basis)
-        if len(above_raw) != n or len(below_raw) != n:
-            print(
-                f"[CSD] CH{channel}: length mismatch basis={n} "
-                f"above={len(above_raw)} below={len(below_raw)}"
-            )
-            return None
-
-        spacing_um = (above_dist + below_dist) / 2.0
-        if spacing_um <= 0:
-            print(f"[CSD] CH{channel}: non-positive spacing ({spacing_um})")
-            return None
-
-        csd = -1*(above_raw.astype(np.float64)
-               - 2.0 * basis.astype(np.float64)
-               + below_raw.astype(np.float64)) / (spacing_um ** 2)
-        
-        return csd
 
     def _show_channel_mode_menu(self, channel: int, global_pos):
         """Popup menu for one channel: pick which of {raw, filtered,
@@ -2143,9 +1940,14 @@ class TraceViewWidget(QWidget):
         modes = self.channel_display_modes.get(channel, {'raw': False, 'filtered': False, 'csd': False})
 
         # Determine whether this channel can actually compute a CSD.
-        self._ensure_csd_neighbor_table()
-        csd_pair = self._csd_neighbors.get(channel)
-        csd_available = (csd_pair is not None and csd_pair[0] is not None and csd_pair[1] is not None)
+        if self._csd_computer is None:
+            csd_available = False
+            csd_reason = "probe geometry not available"
+        else:
+            opts = self._get_channel_options(channel)
+            check = self._csd_computer.is_available(channel, opts.csd_distance)
+            csd_available = bool(check.get("available"))
+            csd_reason = check.get("message", "")
 
         menu = QMenu(self)
         header = menu.addAction(f"CH{channel} — per-channel display")
@@ -2165,16 +1967,8 @@ class TraceViewWidget(QWidget):
         act_csd.setChecked(modes['csd'])
         if not csd_available:
             act_csd.setEnabled(False)
-            if csd_pair is None:
-                reason = "no depth/shank info available for this channel"
-            elif csd_pair[0] is None and csd_pair[1] is None:
-                reason = "no same-shank neighbors above or below"
-            elif csd_pair[0] is None:
-                reason = "no same-shank neighbor above (edge of shank)"
-            else:
-                reason = "no same-shank neighbor below (edge of shank)"
             act_csd.setToolTip(
-                f"CSD is not available for CH{channel}: {reason}. "
+                f"CSD is not available for CH{channel}: {csd_reason} "
                 "A 3-point Laplacian requires both an above and below "
                 "neighbor at a different depth on the same shank."
             )
@@ -2934,33 +2728,15 @@ class TraceViewWidget(QWidget):
         self._trace_normalization_cache[cache_key] = (center, half_range)
         return center, half_range
 
-    def _get_csd_analyzer(self):
-        """Lazily build the CSD analyzer from the probe geometry we were
-        given by MainWindow via set_full_probe_geometry(). Returns None
-        if geometry hasn't been set yet (e.g. before any settings.xml
-        was loaded) or if the analyzer fails to construct."""
-        if self._csd_analyzer is not None:
-            return self._csd_analyzer
-        if not self._probe_data:
-            return None
-        try:
-            self._csd_analyzer = PhaseAmplitudeAnalyzer(self._probe_data)
-        except Exception as exc:
-            print(f"CSD analyzer init failed: {exc}")
-            return None
-        return self._csd_analyzer
-
-
 
     def _compute_channel_csd(self, channel, raw, opts, end_time):
-        """Per-channel CSD using the new distance rule."""
-        analyzer = self._get_csd_analyzer()
-        if analyzer is None:
+        """Per-channel CSD using the shared core.csd implementation."""
+        if self._csd_computer is None:
             return None
         try:
-            csd_signal, info = analyzer.compute_csd_with_options(
-                raw, channel, self.engine.sr, self.engine.data,
-                self.start_time, end_time,
+            csd_signal, info = self._csd_computer.compute(
+                channel, raw, self.engine.data,
+                self.start_time, end_time, self.engine.sr,
                 distance_um=opts.csd_distance,
                 band_low=opts.csd_low,
                 band_high=opts.csd_high,
@@ -2970,16 +2746,8 @@ class TraceViewWidget(QWidget):
             return None
         if not info.get("used", False):
             return None
-        print(
-            f"CSD ch={channel} spacing={info.get('spacing')} "
-            f"above={info.get('above_channel')} below={info.get('below_channel')} "
-            f"above_y={info.get('above_y')} center_y={info.get('center_y')} "
-            f"below_y={info.get('below_y')} "
-            f"csd_std={np.std(csd_signal):.6g} raw_std={np.std(raw):.6g} "
-            f"ratio={np.std(csd_signal) / max(1e-12, np.std(raw)):.6g}"
-        )
         return csd_signal
-
+    
     # ------------------------------------------------------------------
     # Painting
     # ------------------------------------------------------------------

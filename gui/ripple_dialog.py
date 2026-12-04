@@ -56,7 +56,7 @@ from PyQt6.QtWidgets import (
 
 from core.session_sidecar import save_sidecar, load_sidecar
 from core.ripple_detector import RippleDetector, RippleParams, RippleEvent
-from core.phase_amplitude import PhaseAmplitudeAnalyzer
+from core.csd import compute_csd as _compute_csd
 from core.ripple_export import export_ripples_to_csv, export_ripples_per_channel, read_ripples_from_csv
 from core.trace_engine import TraceEngine
 from gui.ripple_trace_view import RippleTraceViewWidget
@@ -91,7 +91,7 @@ class _DetectThread(QThread):
     def __init__(self, channels: list[int], raw_data, sample_rate: float,
                  start_idx: int, end_idx: int, params: RippleParams,
                  use_csd: bool, csd_spacing: float,
-                 pac_analyzer: PhaseAmplitudeAnalyzer,
+                 probe_data: dict,
                  engine=None,
                  exclude_intervals: list[tuple[int, int]] | None = None,
                  parent=None):
@@ -107,7 +107,8 @@ class _DetectThread(QThread):
         self.params = params
         self.use_csd = use_csd
         self.csd_spacing = csd_spacing
-        self.pac_analyzer = pac_analyzer
+        self.probe_data = probe_data
+        
         # Needed so the CSD branch can convert start_idx/end_idx back
         # to the time values compute_csd_with_options expects. May be
         # None when the caller doesn't use CSD; the CSD branch is only
@@ -143,31 +144,16 @@ class _DetectThread(QThread):
                 signal = self.raw_data[start_idx:end_idx, ch].flatten().astype(np.float64)
 
                 if self.use_csd:
-                    # Use the same distance-rule CSD implementation as
-                    # the trace view's per-channel CSD, so the envelope,
-                    # threshold lines, and event peak positions are all
-                    # computed against the SAME signal the trace view
-                    # draws under the channel's "Show CSD" overlay. The
-                    # older compute_csd() used a different neighbor rule
-                    # (no same-x constraint, no strictly-different-y
-                    # constraint), which could pick different neighbors
-                    # and produce a CSD that didn't match the trace
-                    # view's CSD for the same channel.
-                    csd_signal, csd_info = self.pac_analyzer.compute_csd_with_options(
-                        signal, ch, self.sample_rate, self.raw_data,
+                    csd_signal, csd_info = _compute_csd(
+                        ch, signal, self.raw_data, self.probe_data,
                         float(self.engine.sample_to_time(start_idx)),
                         float(self.engine.sample_to_time(end_idx)),
+                        self.sample_rate,
                         distance_um=self.csd_spacing,
-                        band_low=0.0,
-                        band_high=0.0,
                     )
                     if csd_info.get("used", False):
                         signal = csd_signal
                     else:
-                        # CSD unavailable for this channel -- fall back
-                        # to raw signal rather than silently dropping.
-                        # The channel still gets a detection pass, just
-                        # not on CSD.
                         print(f"[RIPPLE-DETECT] CH{ch}: CSD unavailable "
                               f"({csd_info.get('reason', 'unknown')}); "
                               f"falling back to raw signal.")
@@ -210,7 +196,6 @@ class RippleDialog(QDialog):
         self.engine = engine
         self.trace_view = trace_view
         self.probe_data = probe_data
-        self.pac_analyzer = PhaseAmplitudeAnalyzer(probe_data)  # reused for CSD only
         self._detect_thread: _DetectThread | None = None
         self.detector = RippleDetector()
 
@@ -992,7 +977,7 @@ class RippleDialog(QDialog):
             channels, self.engine.data, self.engine.sr,
             start_idx, end_idx, params,
             self.csd_check.isChecked(), self.csd_spacing_spin.value(),
-            self.pac_analyzer,
+            self.probe_data,
             engine=self.engine,
             exclude_intervals=exclude_intervals,
             parent=self,

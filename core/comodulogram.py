@@ -44,8 +44,7 @@ from joblib import Parallel, delayed
 from scipy.signal import decimate
 
 from core.filters import bandpass_filter, hilbert
-from core.phase_amplitude import PhaseAmplitudeAnalyzer
-
+from core.csd import CSDComputer
 
 # Tort et al. (2010) -- 18 bins is the conventional number.
 DEFAULT_N_BINS = 18
@@ -160,15 +159,13 @@ class ComodulogramAnalyzer:
 
         # Delegate CSD computation to the existing PAC analyzer so
         # there is exactly one implementation of the neighbor rule.
-        self._pac_analyzer = PhaseAmplitudeAnalyzer(probe_data)
-
+        self._probe_data = probe_data
+        self._csd_computer = CSDComputer(probe_data)
     # ---- CSD delegation ----
 
     def check_csd_availability_distance(self, channel_idx: int,
                                          distance_um: float) -> dict:
-        return self._pac_analyzer.check_csd_availability_distance(
-            channel_idx, distance_um
-        )
+        return self._csd_computer.is_available(channel_idx, distance_um)
 
     # ---- Main analysis ----
 
@@ -218,11 +215,10 @@ class ComodulogramAnalyzer:
         # ---- Optional CSD ----
         csd_info = None
         if params.use_csd:
-            signal, csd_info = self._pac_analyzer.compute_csd_with_options(
-                signal, channel_idx, sr, raw_data,
-                params.start_time, params.end_time,
+            signal, csd_info = self._csd_computer.compute(
+                channel_idx, signal, raw_data,
+                params.start_time, params.end_time, sr,
                 distance_um=params.csd_spacing,
-                band_low=0.0, band_high=0.0,
             )
 
         # ---- Downsample ----
