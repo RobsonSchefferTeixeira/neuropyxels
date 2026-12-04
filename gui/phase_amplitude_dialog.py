@@ -76,6 +76,7 @@ class PhaseAmplitudeDialog(QDialog):
         self.resize(950, 750)
 
         self.engine = engine
+        self._probe_data = probe_data
         self.analyzer = PhaseAmplitudeAnalyzer(probe_data)
         self._compute_thread: _ComputeThread | None = None
         self._last_results: dict | None = None
@@ -269,13 +270,15 @@ class PhaseAmplitudeDialog(QDialog):
         if not self.csd_check.isChecked():
             self.csd_status_label.setText("")
             return
-        result = self.analyzer.check_csd_availability(
-            self.channel_spin.value(), self.csd_spacing_spin.value()
+        from core.csd import csd_available
+        result = csd_available(
+            self.channel_spin.value(),
+            self._probe_data,
+            self.csd_spacing_spin.value(),
         )
-        color = "#4caf50" if result["available"] else "#e57373"
-        self.csd_status_label.setText(result["message"])
+        color = "#4caf50" if result.get("available") else "#e57373"
+        self.csd_status_label.setText(result.get("message", ""))
         self.csd_status_label.setStyleSheet(f"color: {color}; font-size: 11px;")
-
     # ------------------------------------------------------------------
     # Compute
     # ------------------------------------------------------------------

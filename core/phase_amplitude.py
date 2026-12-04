@@ -37,6 +37,7 @@ import numpy as np
 
 from core.filters import bandpass_filter, hilbert
 from core.wavelet_transform import compute_wavelet_transform, make_theta_matched_cycles
+from core.csd import compute_csd as _compute_csd
 
 
 @dataclass
@@ -83,7 +84,7 @@ class PhaseAmplitudeAnalyzer:
             self.shank_ids = np.asarray(shanks["ids"], dtype=np.int64)
         else:
             self.shank_ids = np.zeros(len(self.channels), dtype=np.int64)
-            
+
         self._probe_data = probe_data
 
     # ------------------------------------------------------------------
@@ -132,9 +133,10 @@ class PhaseAmplitudeAnalyzer:
 
         csd_info = None
         if params.use_csd:
-            data_segment, csd_info = self.compute_csd(
-                data_segment, channel_idx, sr, raw_data,
-                params.start_time, params.end_time, params.csd_spacing,
+            data_segment, csd_info = _compute_csd(
+                channel_idx, data_segment, raw_data, self._probe_data,
+                params.start_time, params.end_time, sr,
+                distance_um=params.csd_spacing,
             )
 
         # ---- Downsample (matches original: scipy.signal.decimate, fir) ----
