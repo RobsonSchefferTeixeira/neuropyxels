@@ -52,6 +52,11 @@ from core.filters import bandpass_filter
 DEFAULT_CSD_DISTANCE_UM = 45.0
 DEFAULT_CONDUCTIVITY = 1.0
 
+_EEG_CSD_MESSAGE = (
+    "Laminar CSD is not defined for EEG layouts (it needs a linear "
+    "depth array)."
+)
+
 
 class CSDComputer:
     """Computes 3-point Laplacian CSD for one channel of a probe.
@@ -63,6 +68,12 @@ class CSDComputer:
     def __init__(self, probe_data: dict):
         coords = probe_data["coordinates"]
         shanks = probe_data.get("shanks", {})
+
+        # The 3-point laminar Laplacian assumes a linear depth array.
+        # On an EEG head map, "same x, different y" would pair e.g.
+        # Fz-Cz-Pz and produce a number with no physical meaning, so
+        # CSD is reported as unavailable for EEG layouts.
+        self.layout = probe_data.get("layout", "probe")
 
         self.channels = np.asarray(coords["channels"], dtype=np.int64)
         self.xcoords = np.asarray(coords["x"], dtype=np.float64)
@@ -88,6 +99,8 @@ class CSDComputer:
         PhaseAmplitudeAnalyzer.check_csd_availability_distance so the
         callers can swap without changes.
         """
+        if self.layout == "eeg":
+            return {"available": False, "message": _EEG_CSD_MESSAGE}
         idx = self._chan_to_idx.get(int(channel))
         if idx is None:
             return {
@@ -223,6 +236,8 @@ class CSDComputer:
             center_channel, center_y, center_x, above_y, below_y,
             band_low, band_high, band_applied.
         """
+        if self.layout == "eeg":
+            return center_signal, {"used": False, "reason": _EEG_CSD_MESSAGE}
         idx = self._chan_to_idx.get(int(center_channel))
         if idx is None:
             return center_signal, {"used": False, "reason": "Channel not found"}

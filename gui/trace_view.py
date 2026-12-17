@@ -824,6 +824,12 @@ class TraceViewWidget(QWidget):
         self._probe_data: dict | None = None
         self._csd_computer: CSDComputer | None = None
 
+        # Display names per channel (EEG labels such as "Fp1-REF").
+        # Empty for probes, where the channel number is the name.
+        self.channel_names: dict[int, str] = {}
+        # "probe" (laminar, coordinates in µm) or "eeg" (head map).
+        self.probe_layout: str = "probe"
+
         self._channel_coord_labels: dict[int, "QLabel"] = {}
         self._channel_buttons: dict[int, "QPushButton"] = {}
 
@@ -1526,7 +1532,7 @@ class TraceViewWidget(QWidget):
             painter.drawText(int(label_x), int(y_pixel), text)
 
         if self.spectrogram_channel is not None:
-            text = f"CH{self.spectrogram_channel}"
+            text = self.channel_display_name(self.spectrogram_channel)
             text_width = metrics.horizontalAdvance(text)
             label_x = spectrogram_rect.right() - 5 - text_width
             y_pixel = spectrogram_rect.top() + text_height
@@ -1883,6 +1889,27 @@ class TraceViewWidget(QWidget):
         self.channel_xcoords = dict(x_map)
         self._invalidate_cache()
 
+    def set_channel_names(self, names: dict[int, str] | None):
+        """Display names per channel (EEG labels). Channels without an
+        entry keep showing their number."""
+        self.channel_names = {int(k): str(v) for k, v in (names or {}).items()}
+        self.update()
+
+    def set_probe_layout(self, layout: str):
+        """'probe' or 'eeg'. EEG layouts hide the (x, y) coordinate
+        labels (head-map positions are schematic) and make CSD report
+        itself unavailable (see core.csd)."""
+        self.probe_layout = layout or "probe"
+        if self._probe_data is not None:
+            self._probe_data["layout"] = self.probe_layout
+            self._csd_computer = CSDComputer(self._probe_data)
+            self._invalidate_cache()
+        self.update()
+
+    def channel_display_name(self, channel: int) -> str:
+        name = self.channel_names.get(int(channel))
+        return name if name else f"CH{channel}"
+
     def set_full_probe_geometry(self, depths, shanks, xcoords):
         """Store the full-probe geometry for features that need to
         reason about every channel on the probe, not just the ones
@@ -1908,6 +1935,7 @@ class TraceViewWidget(QWidget):
                 "shanks": {
                     "ids": [shanks[c] for c in channels],
                 },
+                "layout": self.probe_layout,
             }
             self._csd_computer = CSDComputer(self._probe_data)
 
@@ -1950,7 +1978,7 @@ class TraceViewWidget(QWidget):
             csd_reason = check.get("message", "")
 
         menu = QMenu(self)
-        header = menu.addAction(f"CH{channel} — per-channel display")
+        header = menu.addAction(f"{self.channel_display_name(channel)} — per-channel display")
         header.setEnabled(False)
         menu.addSeparator()
 
@@ -3691,10 +3719,14 @@ class TraceViewWidget(QWidget):
                 + self._channel_offset * channel_height
             )
 
-            # ---- Channel-number button (unchanged) ----
+            # ---- Channel button: number, or name for EEG ----
+            btn_text = self.channel_names.get(ch) or str(ch)
             btn = self._channel_buttons.get(ch)
+            if btn is not None and btn.text() != btn_text:
+                btn.setText(btn_text)
             if btn is None:
-                btn = QPushButton(str(ch), self)
+                btn = QPushButton(btn_text, self)
+                btn.setToolTip(f"Channel {ch}: {btn_text}" if btn_text != str(ch) else "")
                 btn.setFixedSize(button_width, button_height)
                 btn.setStyleSheet(
                     "QPushButton {"
@@ -3720,7 +3752,8 @@ class TraceViewWidget(QWidget):
             y_um = self.full_probe_depths.get(ch)
             lbl = self._channel_coord_labels.get(ch)
 
-            if x_um is None or y_um is None:
+            # Head-map coordinates are schematic, not physical: no label.
+            if x_um is None or y_um is None or self.probe_layout == "eeg":
                 if lbl is not None:
                     lbl.setVisible(False)
                 continue

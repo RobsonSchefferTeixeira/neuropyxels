@@ -89,29 +89,32 @@ class TraceEngine:
             return False
         
         try:
-            self.timestamps = np.load(timestamps_path).flatten()
-            
-            # Validate that timestamps match data length
-            if len(self.timestamps) != self.total_samples:
-                print(f"Warning: Timestamps length ({len(self.timestamps)}) "
-                    f"doesn't match data length ({self.total_samples}). "
-                    f"Using sampling rate for time calculation.")
-                self.timestamps = None
-                self.timestamps_loaded = False
-                return False
-            
-            self.timestamps_loaded = True
-            
-            # Store the first timestamp as the start time reference
-            self.timestamp_start = float(self.timestamps[0])
-            self.timestamp_end = float(self.timestamps[-1])
-            self.timestamp_duration = self.timestamp_end - self.timestamp_start
-            
-            return True
+            return self.set_timestamps_array(np.load(timestamps_path))
         except Exception as e:
             print(f"Error loading timestamps: {e}")
             return False
-            
+
+    def set_timestamps_array(self, timestamps) -> bool:
+        """Attach a per-sample time vector (seconds) already in memory,
+        e.g. built from EDF+D record onsets. Same rules as
+        load_timestamps: used for display/sync only, must have exactly
+        one value per sample."""
+        ts = np.asarray(timestamps, dtype=np.float64).flatten()
+        if len(ts) != self.total_samples:
+            print(f"Warning: Timestamps length ({len(ts)}) "
+                  f"doesn't match data length ({self.total_samples}). "
+                  f"Using sampling rate for time calculation.")
+            self.timestamps = None
+            self.timestamps_loaded = False
+            return False
+
+        self.timestamps = ts
+        self.timestamps_loaded = True
+        self.timestamp_start = float(ts[0])
+        self.timestamp_end = float(ts[-1])
+        self.timestamp_duration = self.timestamp_end - self.timestamp_start
+        return True
+
     def load_data_file(self, file_path) -> None:
         """Memory-map a continuous.dat file."""
         self.data_file = Path(file_path)
@@ -132,6 +135,34 @@ class TraceEngine:
             self.data_file, dtype=self.dtype, mode="r",
             shape=(self.total_samples, self.n_channels),
         )
+        self.data_loaded = True
+
+    def load_array_source(self, source, data_file, sample_rate: float | None = None) -> None:
+        """Use an already-opened, array-like data source instead of a
+        continuous.dat memmap (e.g. core.eeg.edf_reader.EdfSignalArray).
+
+        `source` must have .shape == (n_samples, n_channels), .dtype,
+        and support source[start:end, channel(s)] indexing like a numpy
+        array. `data_file` is the file it came from; it anchors the
+        per-recording analysis folder (see core/analysis_folder.py).
+        """
+        shape = tuple(source.shape)
+        if len(shape) != 2:
+            raise ValueError(f"Data source must be 2-D (samples, channels), got shape {shape}.")
+        if shape[0] == 0 or shape[1] == 0:
+            raise ValueError(f"Data source is empty (shape {shape}).")
+
+        self.data_file = Path(data_file)
+        self.data = source
+        self.n_channels = int(shape[1])
+        self.dtype = np.dtype(source.dtype)
+        if sample_rate is not None:
+            self.sr = float(sample_rate)
+        self.total_samples = int(shape[0])
+        self.total_duration = self.total_samples / self.sr
+        self.current_channels = list(range(min(8, self.n_channels)))
+        self.timestamps = None
+        self.timestamps_loaded = False
         self.data_loaded = True
 
     def load_spikes(self, spikes_dir) -> bool:

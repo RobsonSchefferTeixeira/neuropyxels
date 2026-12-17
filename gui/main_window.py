@@ -47,6 +47,10 @@ from core.phy_loader import load_phy_folder, PhyLoadError
 from gui.theta_cycle_dialog import ThetaCycleDialog
 from gui.export_panel import ExportDataPanel
 from gui.comodulogram_dialog import ComodulogramDialog
+from gui.head_map_widget import HeadMapWidget
+from core.eeg.edf_header import EdfFormatError, read_edf_header, rate_groups
+from core.eeg.edf_reader import open_edf
+from core.eeg.montage import build_eeg_probe_data, load_custom_montage
 
 class ColorButton(QPushButton):
 
@@ -316,6 +320,9 @@ class MainWindow(QMainWindow):
         self._open_theta_cycle_dialogs: list[ThetaCycleDialog] = []
         self.export_data_panel: ExportDataPanel | None = None
         self.export_data_dock = None
+        # The open EEG recording (core.eeg.edf_reader.EdfRecording), kept
+        # so a custom montage can re-lay-out its channel labels.
+        self._eeg_recording = None
 
         self._build_menu()
         self._build_trace_view()
@@ -1207,28 +1214,28 @@ class MainWindow(QMainWindow):
         neural_menu.addAction(open_timestamps_action)
 
         # ------------------------------------------------------------------
-        # EEG Data (placeholder)
+        # EEG Data
         # ------------------------------------------------------------------
-        # Not yet implemented. Entries are disabled rather than showing a
-        # "not implemented" popup on click -- the structure is visible
-        # now, and the tooltips explain what will eventually live here.
+        # An EDF file carries both the "probe" (channel labels -> head
+        # map) and the data, so one action loads both.
         eeg_menu = file_menu.addMenu("&EEG Data")
+        eeg_menu.setToolTipsVisible(True)
 
-        open_edf_action = QAction("Open EDF / Montage", self)
+        open_edf_action = QAction("Open EDF…", self)
         open_edf_action.setToolTip(
-            "Not yet implemented. Will load an EDF file and derive an "
-            "electrode montage from its channel labels."
+            "Load an EDF/EDF+ file. Channel labels are placed on a head "
+            "map (idealized 10-10 positions); click electrodes to show "
+            "their signals, as with a probe."
         )
-        open_edf_action.setEnabled(False)
         open_edf_action.triggered.connect(self._on_open_eeg_edf)
         eeg_menu.addAction(open_edf_action)
 
-        load_montage_action = QAction("Load Custom Montage (JSON)", self)
+        load_montage_action = QAction("Load Custom Montage (JSON)…", self)
         load_montage_action.setToolTip(
-            "Not yet implemented. Will load a user-provided montage "
-            "description for EEG data that has no usable EDF header."
+            "Re-position the channels of the open EEG file from a JSON "
+            "file: {\"positions\": {\"Fp1\": [x, y], ...}} in head-radius "
+            "units (head outline = 1, nose towards +y). See docs/eeg.md."
         )
-        load_montage_action.setEnabled(False)
         load_montage_action.triggered.connect(self._on_load_custom_montage)
         eeg_menu.addAction(load_montage_action)
 
@@ -1788,7 +1795,10 @@ class MainWindow(QMainWindow):
                 w.deleteLater()
 
         # ---- Build the new map, inside the slot ----
-        self.probe_map = ProbeMapWidget(probe_data)
+        # EEG montages get a head map; everything else a probe map. Both
+        # share the same signals and public API.
+        map_cls = HeadMapWidget if probe_data.get("layout") == "eeg" else ProbeMapWidget
+        self.probe_map = map_cls(probe_data)
         self.probe_map.channelsSelected.connect(self._on_channels_selected)
         self.probe_map.channelsRejectedChanged.connect(
             self._on_channels_rejected
@@ -1832,6 +1842,13 @@ class MainWindow(QMainWindow):
         probe_data = self._probes["probes"][self._current_probe_key]
         coords = probe_data.get("coordinates", {})
         channels = coords.get("channels", [])
+
+        # Layout first: set_full_probe_geometry builds the CSD helper
+        # from it. Names are empty for probes (channel number shown).
+        self.trace_view.set_probe_layout(probe_data.get("layout", "probe"))
+        labels = probe_data.get("channel_labels") or []
+        self.trace_view.set_channel_names(dict(zip(channels, labels)))
+
         if not channels:
             return
 
@@ -1863,6 +1880,15 @@ class MainWindow(QMainWindow):
                         sample_rate: float | None = None):
         """Load a continuous.dat into a fresh TraceEngine and hand it to
         the trace view."""
+        if (self._current_probe_key and self._probes
+                and self._probes["probes"][self._current_probe_key].get("layout") == "eeg"):
+            QMessageBox.warning(
+                self, "EEG montage active",
+                "The active channel layout comes from an EEG file. Load a "
+                "probe (settings.xml or a probe definition) before opening "
+                "a continuous.dat."
+            )
+            return
         if n_channels is None and self._current_probe_key:
             probe_data = self._probes["probes"][self._current_probe_key]
             n_channels = len(probe_data["coordinates"]["channels"]) or self.engine.n_channels
@@ -1884,6 +1910,26 @@ class MainWindow(QMainWindow):
             )
             return
 
+        self._install_engine(
+            new_engine,
+            f"Loaded {path.name}  —  {new_engine.total_duration:.1f}s, "
+            f"{new_engine.n_channels} channels @ {new_engine.sr:.0f} Hz",
+        )
+
+    def _close_data_dialogs(self):
+        """Close every analysis dialog: they hold the previous engine."""
+        for dialogs in (self._open_pac_dialogs, self._open_power_dialogs,
+                        self._open_ripple_dialogs, self._open_psd_dialogs,
+                        self._open_theta_cycle_dialogs, self._open_theta_dialogs,
+                        self._open_comodulogram_dialogs):
+            for dialog in list(dialogs):
+                dialog.close()
+
+    def _install_engine(self, new_engine: TraceEngine, status: str):
+        """Make `new_engine` the app's data source: close dialogs tied
+        to the old one, reset per-recording overlays, and push the
+        current selection and geometry to the trace view. Shared by the
+        continuous.dat and EDF loaders."""
         # Carry over the current probe-map selection as the initial
         # channel set.
         if self.probe_map is not None:
@@ -1891,24 +1937,14 @@ class MainWindow(QMainWindow):
             if selected:
                 new_engine.set_channels(selected)
 
-        # Close any open analysis dialogs.
-        for dialog in list(self._open_pac_dialogs):
-            dialog.close()
-        for dialog in list(self._open_power_dialogs):
-            dialog.close()
-        for dialog in list(self._open_ripple_dialogs):
-            dialog.close()
-        for dialog in list(self._open_psd_dialogs):
-            dialog.close()
-        for dialog in list(self._open_theta_cycle_dialogs):
-            dialog.close()
+        self._close_data_dialogs()
 
         self.engine = new_engine
         self.trace_view.set_data_source(self.engine)
 
         if getattr(self, "export_data_panel", None) is not None:
             self.export_data_panel.update_engine(self.engine, self._current_probe_data_dict())
-        
+
         self.trace_view.clear_theta_cycles()
 
         # Spike rasters belong to the old recording. Clear them and
@@ -1916,12 +1952,8 @@ class MainWindow(QMainWindow):
         self.trace_view.set_raster_units([])
         if self.phy_units_panel is not None:
             self.phy_units_panel.set_phy_data(None)
-        if self.phy_units_panel is not None:
             self.phy_units_panel.set_recolor_enabled(False)
-        if self.trace_view is not None:
-            self.trace_view.set_spike_recolor_visible(False)
-
-
+        self.trace_view.set_spike_recolor_visible(False)
 
         self.trace_view.clear_theta_epochs()
 
@@ -1929,43 +1961,13 @@ class MainWindow(QMainWindow):
             selected = self.probe_map.get_selected_channels()
             if selected:
                 self.trace_view.set_channels(selected)
-
-                # Pass depth, x, AND shank info to trace view. Shank
-                # info is required for CSD: the 3-point Laplacian is
-                # taken within a shank, never across. x-coords are used
-                # to break ties among same-depth candidates.
-                if self._current_probe_key and self._probes:
-                    probe_data = self._probes["probes"][self._current_probe_key]
-                    depths = dict(zip(
-                        probe_data["coordinates"]["channels"],
-                        probe_data["coordinates"]["y"]
-                    ))
-                self.trace_view.set_channel_depths(depths)
-
-                xcoords = dict(zip(
-                    probe_data["coordinates"]["channels"],
-                    probe_data["coordinates"]["x"]
-                ))
-                self.trace_view.set_channel_xcoords(xcoords)
-
-                shank_ids = probe_data.get("shanks", {}).get("ids") or [0] * len(probe_data["coordinates"]["channels"])
-                shank_map = dict(zip(probe_data["coordinates"]["channels"], shank_ids))
-                self.trace_view.set_channel_shanks(shank_map)
-
-                # Full-probe geometry for CSD neighbor lookup: every
-                # channel on the probe, not just the ones currently
-                # selected for display. CSD's Laplacian must use the
-                # physical neighbors of a channel, regardless of
-                # whether they happen to be drawn right now.
-                self.trace_view.set_full_probe_geometry(depths, shank_map, xcoords)
+                # Depth, x, shank and full-probe geometry (CSD neighbor
+                # lookup uses every channel on the probe, not just the
+                # displayed ones).
+                self._push_full_probe_geometry_to_trace_view()
 
         self._update_analysis_actions_enabled()
-
-
-        self._update_status(
-            f"Loaded {path.name}  —  {new_engine.total_duration:.1f}s, "
-            f"{new_engine.n_channels} channels @ {new_engine.sr:.0f} Hz"
-        )
+        self._update_status(status)
 
     def _on_toggle_phy_units_dock(self, checked: bool):
         """Show or hide the Phy Units dock via the Panels menu."""
@@ -2068,20 +2070,167 @@ class MainWindow(QMainWindow):
             f"Open Data to load the corresponding continuous.dat."
         )
 
+    # ------------------------------------------------------------------
+    # EEG (EDF / EDF+)
+    # ------------------------------------------------------------------
+
     def _on_open_eeg_edf(self):
-        """Placeholder. The EEG Data menu is disabled for now; this
-        handler exists so the eventual implementation has a home."""
-        QMessageBox.information(
-            self, "Not yet implemented",
-            "EEG/EDF loading is planned but not yet available."
+        path_str, _ = QFileDialog.getOpenFileName(
+            self, "Open EDF", "", "EDF files (*.edf *.EDF);;All files (*)"
         )
+        if not path_str:
+            return
+        self.load_eeg_file(Path(path_str))
+
+    def _choose_edf_rate_group(self, header) -> list[int] | None:
+        """Ask which sampling-rate group to load when the file mixes
+        rates. Returns signal indices, or None if the user cancelled."""
+        from PyQt6.QtWidgets import QInputDialog
+
+        groups = rate_groups(header)
+        if not groups:
+            raise EdfFormatError("The file has no data signals (only annotations).")
+        if len(groups) == 1:
+            return list(groups[0][1])
+
+        items = []
+        for rate, idx in groups:
+            names = ", ".join(header.signals[i].label for i in idx[:6])
+            more = f", … (+{len(idx) - 6})" if len(idx) > 6 else ""
+            items.append(f"{rate:g} Hz — {len(idx)} signal(s): {names}{more}")
+        choice, ok = QInputDialog.getItem(
+            self, "Several sampling rates",
+            "This file stores signals at different sampling rates.\n"
+            "Choose which group to load (one rate is shown at a time):",
+            items, 0, False,
+        )
+        if not ok:
+            return None
+        return list(groups[items.index(choice)][1])
+
+    def load_eeg_file(self, path: Path):
+        """Open an EDF/EDF+ file: build the head-map montage from its
+        channel labels and install it as the active "probe", then attach
+        its data as the active recording."""
+        try:
+            header = read_edf_header(path)
+            signal_indices = self._choose_edf_rate_group(header)
+            if signal_indices is None:
+                return
+            rec = open_edf(path, signal_indices=signal_indices)
+        except (EdfFormatError, OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Failed to open EDF",
+                                 f"Could not read {path.name}:\n\n{exc}")
+            return
+
+        # Rejected channels are channel numbers of the previous layout;
+        # they mean something else on a new montage, so start clean.
+        self._rejected_channels = set()
+        self.rejected_channels_edit.blockSignals(True)
+        self.rejected_channels_edit.setText("")
+        self.rejected_channels_edit.blockSignals(False)
+
+        self._eeg_recording = rec
+        self._install_eeg_montage(rec)
+
+        new_engine = TraceEngine(
+            n_channels=rec.n_channels,
+            sample_rate=rec.sample_rate,
+            dtype=np.dtype(rec.data.dtype),
+        )
+        try:
+            new_engine.load_array_source(rec.data, rec.path, sample_rate=rec.sample_rate)
+        except ValueError as exc:
+            QMessageBox.critical(self, "Failed to open EDF", str(exc))
+            return
+        if rec.timestamps is not None:
+            # EDF+D: records have gaps; show real record times.
+            new_engine.set_timestamps_array(rec.timestamps)
+
+        parts = [
+            f"Loaded {path.name} ({rec.header.file_type})  —  "
+            f"{new_engine.total_duration:.1f}s, {rec.n_channels} channels "
+            f"@ {rec.sample_rate:g} Hz, values in digital counts"
+        ]
+        if rec.annotations:
+            parts.append(f"{len(rec.annotations)} annotation(s)")
+        if rec.skipped:
+            parts.append(f"{len(rec.skipped)} signal(s) at other rates not loaded")
+        self._install_engine(new_engine, "  ·  ".join(parts))
+
+        self.probe_map_dock.setVisible(True)
+        self.probe_map_dock.resize(560, 700)
+        self.probe_map_dock.raise_()
+
+        if rec.header.warnings:
+            QMessageBox.warning(
+                self, "EDF header warnings",
+                "The file was opened, but:\n\n- " + "\n- ".join(rec.header.warnings),
+            )
+
+    def _install_eeg_montage(self, rec, custom_positions=None):
+        """Turn the recording's channel labels into a head-map probe
+        dict and make it the single active "stream"."""
+        probe_data = build_eeg_probe_data(
+            rec.labels, rec.sample_rate, name=rec.path.stem,
+            custom_positions=custom_positions,
+            extra={
+                "file_type": rec.header.file_type,
+                "physical_dimensions": list(rec.physical_dimensions),
+                "gains": list(rec.gains),
+                "offsets": list(rec.offsets),
+                "skipped_signals": [[label, rate] for label, rate in rec.skipped],
+            },
+        )
+        stream_key = f"{rec.path.stem}-eeg"
+        self._probes = {"record_path": str(rec.path.parent), "probes": {stream_key: probe_data}}
+        self._settings_path = None
+
+        self.stream_picker.blockSignals(True)
+        self.stream_picker.clear()
+        self.stream_picker.addItem(stream_key)
+        self.stream_picker.setEnabled(True)
+        self.stream_picker.blockSignals(False)
+
+        self._current_probe_key = stream_key
+        self._load_probe_map(probe_data)
+        self._update_analysis_actions_enabled()
 
     def _on_load_custom_montage(self):
-        """Placeholder, same as _on_open_eeg_edf."""
-        QMessageBox.information(
-            self, "Not yet implemented",
-            "Loading a custom EEG montage is planned but not yet "
-            "available."
+        rec = self._eeg_recording
+        active_is_eeg = bool(
+            self._current_probe_key and self._probes
+            and self._probes["probes"].get(self._current_probe_key, {}).get("layout") == "eeg"
+        )
+        if rec is None or not active_is_eeg:
+            QMessageBox.information(
+                self, "No EEG file open",
+                "Open an EDF file first (File → EEG Data → Open EDF…)."
+            )
+            return
+
+        path_str, _ = QFileDialog.getOpenFileName(
+            self, "Load Custom Montage", "", "JSON files (*.json);;All files (*)"
+        )
+        if not path_str:
+            return
+        try:
+            positions = load_custom_montage(path_str)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Invalid montage",
+                                 f"Could not read {Path(path_str).name}:\n\n{exc}")
+            return
+
+        previous = self.probe_map.get_selected_channels() if self.probe_map else []
+        self._install_eeg_montage(rec, custom_positions=positions)
+        if previous and self.probe_map is not None:
+            self.probe_map.set_selected_channels(previous)
+
+        placed = sum(1 for g in self._probes["probes"][self._current_probe_key]["shanks"]["ids"]
+                     if g == 0)
+        self._update_status(
+            f"Custom montage {Path(path_str).name}: {placed}/{rec.n_channels} "
+            f"channel(s) placed on the head."
         )
 
     def _on_open_probe_definition(self):
@@ -2253,7 +2402,10 @@ class MainWindow(QMainWindow):
         """
         self.selected_list.clear()
         for ch in channels:
-            self.selected_list.addItem(QListWidgetItem(f"CH{ch}"))
+            name = self.trace_view.channel_names.get(ch) if self.trace_view else None
+            # EEG: "3 · C3-A2" -- the number is what the Rejected field takes.
+            text = f"{ch} · {name}" if name else f"CH{ch}"
+            self.selected_list.addItem(QListWidgetItem(text))
         self.selected_channels_dock.setWindowTitle(
             f"Selected Channels ({len(channels)})"
         )

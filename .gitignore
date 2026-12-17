@@ -9,6 +9,7 @@ try_probe_map.py
 /test_data/
 /neuronexus_example/
 /neuropixels_example/
+/eeg_example/
 # --- Python ---
 __pycache__/
 *.py[cod]

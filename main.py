@@ -6,6 +6,7 @@ Entry point for data_explorer.
 Usage:
     python main.py
     python main.py path/to/settings.xml
+    python main.py path/to/recording.edf
 """
 import os
 import sys
@@ -34,10 +35,12 @@ def main():
 
     if len(sys.argv) > 1:
         settings_path = Path(sys.argv[1])
-        if settings_path.exists():
-            window.load_settings_file(settings_path)
-        else:
+        if not settings_path.exists():
             print(f"Warning: {settings_path} does not exist, skipping auto-load.")
+        elif settings_path.suffix.lower() == ".edf":
+            window.load_eeg_file(settings_path)
+        else:
+            window.load_settings_file(settings_path)
 
     sys.exit(app.exec())
 
