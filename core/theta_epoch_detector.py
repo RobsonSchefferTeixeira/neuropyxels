@@ -29,7 +29,11 @@ class ThetaEpochParams:
     theta_high: float = 12.0     # Theta band high (Hz)
     delta_low: float = 1.0       # Delta band low (Hz)
     delta_high: float = 4.0      # Delta band high (Hz)
-    ratio_threshold: float = 1.5  # Theta/delta power ratio threshold
+    # Theta/delta power ratio threshold. 4.0 = the value the GUI has
+    # always used; the core default used to be 1.5, so scripts and the
+    # GUI gave different epochs. The GUI now reads its defaults from
+    # this dataclass, so this is the single source.
+    ratio_threshold: float = 4.0
     min_duration_ms: float = 500.0  # Minimum epoch duration (ms)
     merge_gap_ms: float = 500.0     # Merge epochs separated by this gap (ms)
     power_window_ms: float = 1000.0 # Window for averaging instantaneous band power

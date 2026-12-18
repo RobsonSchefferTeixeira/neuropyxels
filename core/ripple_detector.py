@@ -81,8 +81,58 @@ class RippleEvent:
     manual: bool = False        # True if added/edited by hand rather than detected
 
 
+def exclusion_mask(n_samples: int, start_sample: int,
+                   intervals) -> np.ndarray | None:
+    """Boolean mask (True = excluded) for a signal of n_samples that
+    starts at absolute sample start_sample.
+
+    intervals: iterable of absolute (lo, hi) sample pairs, hi INCLUSIVE
+    (the convention theta epochs use when passed as exclusions).
+    Returns None when nothing in the window is excluded."""
+    n_samples = int(n_samples)
+    mask = np.zeros(n_samples, dtype=bool)
+    for lo, hi in intervals or ():
+        rel_lo = max(0, int(lo) - int(start_sample))
+        rel_hi = min(n_samples - 1, int(hi) - int(start_sample))
+        if rel_lo <= rel_hi:
+            mask[rel_lo:rel_hi + 1] = True
+    return mask if mask.any() else None
+
+
 class RippleDetector:
     """Stateless detection logic; safe to reuse across channels/calls."""
+
+    def envelope_thresholds(self, envelope: np.ndarray, params: RippleParams,
+                            exclude_mask: np.ndarray | None = None) -> dict | None:
+        """Baseline mean/SD of the envelope and the resulting absolute
+        peak/boundary thresholds -- exactly what detect() uses.
+
+        Excluded samples do not contribute to the baseline. Returns None
+        when every sample is excluded. Exposed so displays (threshold
+        lines) and sidecars report the thresholds actually used instead
+        of recomputing them from the whole window."""
+        envelope = np.asarray(envelope, dtype=np.float64)
+        if exclude_mask is not None:
+            exclude_mask = np.asarray(exclude_mask, dtype=bool)
+            if exclude_mask.shape != envelope.shape:
+                raise ValueError(
+                    f"exclude_mask shape {exclude_mask.shape} must match "
+                    f"envelope shape {envelope.shape}"
+                )
+            baseline = envelope[~exclude_mask]
+        else:
+            baseline = envelope
+        if baseline.size == 0:
+            return None
+        mean_env = float(np.mean(baseline))
+        sd_env = float(np.std(baseline))
+        return {
+            "baseline_mean": mean_env,
+            "baseline_sd": sd_env,
+            "baseline_n_samples": int(baseline.size),
+            "peak_threshold": mean_env + params.peak_threshold_sd * sd_env,
+            "boundary_threshold": mean_env + params.boundary_threshold_sd * sd_env,
+        }
 
     def apply_ripple_filter(self, signal: np.ndarray, sample_rate: float,
                              params: RippleParams) -> np.ndarray:
@@ -152,25 +202,15 @@ class RippleDetector:
 
         envelope = self.compute_envelope(filtered, sample_rate, params)
 
+        thresholds = self.envelope_thresholds(envelope, params, exclude_mask)
+        if thresholds is None:
+            # Everything excluded -- nothing to compute a baseline
+            # from, so nothing can be detected either.
+            return []
         if exclude_mask is not None:
             exclude_mask = np.asarray(exclude_mask, dtype=bool)
-            if exclude_mask.shape != envelope.shape:
-                raise ValueError(
-                    f"exclude_mask shape {exclude_mask.shape} must match "
-                    f"envelope shape {envelope.shape}"
-                )
-            baseline_samples = envelope[~exclude_mask]
-            if baseline_samples.size == 0:
-                # Everything excluded -- nothing to compute a baseline
-                # from, so nothing can be detected either.
-                return []
-        else:
-            baseline_samples = envelope
-
-        mean_env = np.mean(baseline_samples)
-        sd_env = np.std(baseline_samples)
-        peak_threshold = mean_env + params.peak_threshold_sd * sd_env
-        boundary_threshold = mean_env + params.boundary_threshold_sd * sd_env
+        peak_threshold = thresholds["peak_threshold"]
+        boundary_threshold = thresholds["boundary_threshold"]
 
         # Candidate peak samples: local points above the peak threshold.
         # Excluded samples never qualify as a candidate peak, on top of

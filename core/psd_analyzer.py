@@ -37,8 +37,9 @@ class PsdAnalyzer:
     def __init__(self, engine):
         """
         engine : TraceEngine
-            The loaded recording. PsdAnalyzer only reads
-            engine.data / engine.sr / engine.total_duration.
+            The loaded recording. start_time / end_time are display
+            time (engine.get_time_range() basis), converted to samples
+            by the engine's time base.
         """
         self.engine = engine
 
@@ -62,8 +63,9 @@ class PsdAnalyzer:
             raise ValueError(f"Channel {channel} out of range.")
 
         if params.use_whole_recording:
-            start_time = 0.0
-            end_time = float(self.engine.total_duration)
+            # Display-time bounds: with timestamps loaded these start at
+            # the Open Ephys clock, not at 0.
+            start_time, end_time = (float(t) for t in self.engine.get_time_range())
         else:
             start_time = float(params.start_time)
             end_time = float(params.end_time)
@@ -71,8 +73,10 @@ class PsdAnalyzer:
         if end_time <= start_time:
             raise ValueError("End time must be greater than start time.")
 
+        start_sample, end_sample = self.engine.get_time_window_sample_range(start_time, end_time)
         raw = self.engine.get_channel_data(channel, start_time, end_time)
         raw = np.asarray(raw, dtype=np.float64)
+        n_raw = int(raw.size)
         if raw.size < 2:
             raise ValueError("Not enough samples in the selected window.")
 
@@ -86,6 +90,7 @@ class PsdAnalyzer:
         sr = float(self.engine.sr)
 
         # ---- Optional downsampling before the PSD ----
+        decimation_note = None
         if params.target_sr is not None and params.target_sr > 0 and sr > params.target_sr:
             from scipy.signal import decimate
             dec_factor = int(round(sr / params.target_sr))
@@ -93,11 +98,14 @@ class PsdAnalyzer:
                 try:
                     raw = decimate(raw, dec_factor, ftype="fir")
                     sr = sr / dec_factor
-                except Exception:
-                    # If decimation fails for any reason (segment too short,
-                    # numerical issue), fall through with the original
-                    # signal and rate rather than crashing the whole PSD.
-                    pass
+                except ValueError as exc:
+                    # Typically a segment too short for the FIR filter.
+                    # Continue at the original rate, but say so in the
+                    # result instead of silently changing the analysis.
+                    decimation_note = (
+                        f"downsampling to {params.target_sr:g} Hz failed ({exc}); "
+                        f"PSD computed at {sr:g} Hz"
+                    )
 
         # Guard the parameters against the actual segment length: scipy
         # raises if nperseg > len(x), and noverlap must be < nperseg.
@@ -138,5 +146,11 @@ class PsdAnalyzer:
             "end_time": end_time,
             "sample_rate": float(sr),
             "n_samples": int(n_samples),
+            # Window actually analysed, as absolute samples, and its
+            # length in seconds from the sample rate (not timestamps).
+            "start_sample": int(start_sample),
+            "end_sample": int(end_sample),
+            "duration_s": n_raw / float(self.engine.sr),
+            "decimation_note": decimation_note,
             "params": params,
         }

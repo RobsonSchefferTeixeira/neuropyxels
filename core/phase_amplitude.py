@@ -38,6 +38,7 @@ import numpy as np
 from core.filters import bandpass_filter, hilbert
 from core.wavelet_transform import compute_wavelet_transform, make_theta_matched_cycles
 from core.csd import compute_csd as _compute_csd
+from core.timebase import resolve_sample_window
 
 
 @dataclass
@@ -47,6 +48,11 @@ class PhaseAmplitudeParams:
     channel: int
     start_time: float = 0.0
     end_time: float = 10.0
+    # Absolute sample window [start_sample, end_sample). Set by the GUI
+    # from the engine's time base; when None, start_time/end_time are
+    # elapsed seconds from the first sample (see core/timebase.py).
+    start_sample: int | None = None
+    end_sample: int | None = None
     phase_low: float = 5.0
     phase_high: float = 10.0
     freq_low: float = 20.0
@@ -119,15 +125,12 @@ class PhaseAmplitudeAnalyzer:
         sr = sample_rate
         channel_idx = params.channel
         if channel_idx not in self.channels:
-            idx = int(np.argmin(np.abs(self.channels - channel_idx)))
-            channel_idx = int(self.channels[idx])
-
-        start_idx = max(0, int(params.start_time * sr))
-        end_idx = min(raw_data.shape[0], int(params.end_time * sr))
-        if start_idx >= end_idx:
             raise ValueError(
-                f"Invalid time range: start_idx={start_idx} >= end_idx={end_idx}"
+                f"Channel {channel_idx} is not on the active probe; "
+                f"pick one of the probe's channels."
             )
+
+        start_idx, end_idx = resolve_sample_window(params, sr, raw_data.shape[0])
 
         data_segment = raw_data[start_idx:end_idx, channel_idx].flatten().astype(np.float64)
 
@@ -135,7 +138,7 @@ class PhaseAmplitudeAnalyzer:
         if params.use_csd:
             data_segment, csd_info = _compute_csd(
                 channel_idx, data_segment, raw_data, self._probe_data,
-                params.start_time, params.end_time, sr,
+                start_idx, sr,
                 distance_um=params.csd_spacing,
             )
 
@@ -204,6 +207,9 @@ class PhaseAmplitudeAnalyzer:
             "phase_bins": phase_bins,
             "sample_rate": sr,
             "csd_info": csd_info,
-            "use_csd": params.use_csd,
+            # use_csd = CSD actually used; csd_requested = asked for
+            # (see comodulogram.py).
+            "use_csd": bool(params.use_csd and csd_info and csd_info.get("used")),
+            "csd_requested": bool(params.use_csd),
         }
 

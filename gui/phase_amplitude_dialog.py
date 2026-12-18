@@ -257,10 +257,14 @@ class PhaseAmplitudeDialog(QDialog):
         self._on_csd_toggled(self.csd_check.checkState())
 
     def _sync_time_range_from_engine(self):
+        # Display time (timestamp seconds if timestamps.npy is loaded,
+        # else elapsed seconds) -- the same values the trace view shows.
         if self.engine.data_loaded:
-            self.start_spin.setRange(0.0, self.engine.total_duration)
-            self.end_spin.setRange(0.01, self.engine.total_duration)
-            self.end_spin.setValue(min(10.0, self.engine.total_duration))
+            t_min, t_max = self.engine.get_time_range()
+            self.start_spin.setRange(t_min, t_max)
+            self.end_spin.setRange(t_min + 0.01, t_max)
+            self.start_spin.setValue(t_min)
+            self.end_spin.setValue(t_min + min(10.0, t_max - t_min))
 
     # ------------------------------------------------------------------
     # CSD availability feedback
@@ -284,7 +288,7 @@ class PhaseAmplitudeDialog(QDialog):
     # ------------------------------------------------------------------
 
     def _collect_params(self) -> PhaseAmplitudeParams:
-        return PhaseAmplitudeParams(
+        params = PhaseAmplitudeParams(
             channel=self.channel_spin.value(),
             start_time=self.start_spin.value(),
             end_time=self.end_spin.value(),
@@ -301,6 +305,11 @@ class PhaseAmplitudeDialog(QDialog):
             use_csd=self.csd_check.isChecked(),
             csd_spacing=self.csd_spacing_spin.value(),
         )
+        # Resolve the display-time window to absolute samples once, here,
+        # through the engine's time base; the analyser uses these.
+        params.start_sample, params.end_sample = self.engine.get_time_window_sample_range(
+            params.start_time, params.end_time)
+        return params
 
     def _on_compute_clicked(self):
         if not self.engine.data_loaded:
@@ -427,6 +436,9 @@ class PhaseAmplitudeDialog(QDialog):
             info = results["csd_info"]
             csd_str = (f" | CSD: ch{info['above_channel']}\u2191 ch{info['below_channel']}\u2193 "
                        f"(spacing {info['spacing']:.0f}\u00b5m)")
+        elif results.get("csd_requested"):
+            reason = (results.get("csd_info") or {}).get("reason", "unknown reason")
+            csd_str = f" | CSD requested but NOT used ({reason}): result is from the LFP"
 
         self.status_label.setText(
             f"Channel {results['channel']} (depth {depth}){csd_str}  |  "

@@ -25,8 +25,14 @@ Contents (version 1):
       "analysis_end_sample": 24000000,
       "channels": [18],
       "params": { ... },             # kind-specific, matches the dataclass
-      "landmark_names": [ ... ]      # OPTIONAL: 6 strings, theta_cycles only
+      "landmark_names": [ ... ],     # OPTIONAL: 6 strings, theta_cycles only
+      "provenance": { ... }          # OPTIONAL: core/provenance.py block --
+                                     # source file, time base, units, and
+                                     # what was actually applied/excluded
     }
+
+Readers must ignore keys they do not know; "provenance" is written by
+newer versions and ignored when loading (it is a record, not state).
 
 ``landmark_names`` is only written by theta-cycle saves. It gives the
 exact landmark identity of each ref_1..ref_6 CSV column for the
@@ -82,6 +88,7 @@ def save_sidecar(
     channels: list[int],
     params: Any,
     landmark_names: list[str] | None = None,
+    provenance: dict | None = None,
 ) -> Path:
     """Write the sidecar next to the CSV. Returns the sidecar path.
 
@@ -103,8 +110,10 @@ def save_sidecar(
     }
     if landmark_names is not None:
         payload["landmark_names"] = [str(n) for n in landmark_names]
+    if provenance is not None:
+        payload["provenance"] = provenance
     sidecar.parent.mkdir(parents=True, exist_ok=True)
-    with open(sidecar, "w") as f:
+    with open(sidecar, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
     return sidecar
 
@@ -118,7 +127,7 @@ def load_sidecar(csv_path: str | Path) -> dict | None:
     sidecar = sidecar_path_for(csv_path)
     if not sidecar.exists():
         return None
-    with open(sidecar, "r") as f:
+    with open(sidecar, "r", encoding="utf-8") as f:
         data = json.load(f)
 
     version = int(data.get("version", 0))

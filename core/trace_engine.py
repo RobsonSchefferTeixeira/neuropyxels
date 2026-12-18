@@ -25,6 +25,8 @@ from typing import Optional
 import numpy as np
 from scipy.signal import butter, sosfilt, iirnotch, filtfilt
 
+from core.timebase import TimeBase, TimestampError
+
 
 class TraceEngine:
     """
@@ -77,6 +79,11 @@ class TraceEngine:
         self.timestamp_end = 0.0
         self.timestamp_duration = 0.0
 
+        # Single owner of seconds <-> samples conversion (core/timebase.py).
+        self.timebase = TimeBase(self.sr, 0)
+        # Why the last timestamps file was refused (None = accepted / none).
+        self.timestamps_error: Optional[str] = None
+
         self.phy_data = None
     # ------------------------------------------------------------------
     # Loading
@@ -98,22 +105,34 @@ class TraceEngine:
         """Attach a per-sample time vector (seconds) already in memory,
         e.g. built from EDF+D record onsets. Same rules as
         load_timestamps: used for display/sync only, must have exactly
-        one value per sample."""
-        ts = np.asarray(timestamps, dtype=np.float64).flatten()
-        if len(ts) != self.total_samples:
-            print(f"Warning: Timestamps length ({len(ts)}) "
-                  f"doesn't match data length ({self.total_samples}). "
+        one finite, non-decreasing value per sample. On failure the
+        engine stays in sample-rate time and the reason is kept in
+        self.timestamps_error."""
+        try:
+            tb = TimeBase(self.sr, self.total_samples, timestamps)
+        except TimestampError as exc:
+            print(f"Warning: timestamps not used ({exc}). "
                   f"Using sampling rate for time calculation.")
-            self.timestamps = None
-            self.timestamps_loaded = False
+            self.timestamps_error = str(exc)
+            self.clear_timestamps()
             return False
 
+        self.timestamps_error = None
+        self.timebase = tb
+        ts = tb.timestamps
         self.timestamps = ts
         self.timestamps_loaded = True
         self.timestamp_start = float(ts[0])
         self.timestamp_end = float(ts[-1])
         self.timestamp_duration = self.timestamp_end - self.timestamp_start
         return True
+
+    def clear_timestamps(self) -> None:
+        """Drop any loaded timestamps; display time becomes sample / sr."""
+        self.timestamps = None
+        self.timestamps_loaded = False
+        self.timestamp_start = self.timestamp_end = self.timestamp_duration = 0.0
+        self.timebase = TimeBase(self.sr, self.total_samples)
 
     def load_data_file(self, file_path) -> None:
         """Memory-map a continuous.dat file."""
@@ -123,13 +142,28 @@ class TraceEngine:
 
         file_size = self.data_file.stat().st_size
         bytes_per_sample = np.dtype(self.dtype).itemsize
-        self.total_samples = file_size // (self.n_channels * bytes_per_sample)
+        frame_bytes = self.n_channels * bytes_per_sample
+        self.total_samples = file_size // frame_bytes
         if self.total_samples == 0:
             raise ValueError(
                 f"File {self.data_file} is too small for {self.n_channels} "
                 f"channels at {bytes_per_sample} bytes/sample."
             )
+        # A remainder is the classic symptom of a wrong channel count or
+        # dtype. Keep loading (a truncated last frame also causes it),
+        # but say so; callers can show it.
+        leftover = file_size % frame_bytes
+        self.load_warning: Optional[str] = None
+        if leftover:
+            self.load_warning = (
+                f"File size ({file_size} bytes) is not a multiple of "
+                f"{self.n_channels} channels x {bytes_per_sample} bytes; "
+                f"{leftover} trailing bytes ignored. Check the channel count "
+                f"and dtype."
+            )
+            print(f"Warning: {self.load_warning}")
         self.total_duration = self.total_samples / self.sr
+        self.clear_timestamps()
 
         self.data = np.memmap(
             self.data_file, dtype=self.dtype, mode="r",
@@ -161,8 +195,8 @@ class TraceEngine:
         self.total_samples = int(shape[0])
         self.total_duration = self.total_samples / self.sr
         self.current_channels = list(range(min(8, self.n_channels)))
-        self.timestamps = None
-        self.timestamps_loaded = False
+        self.load_warning = None
+        self.clear_timestamps()
         self.data_loaded = True
 
     def load_spikes(self, spikes_dir) -> bool:
@@ -210,19 +244,18 @@ class TraceEngine:
         self, cluster_id: int, start_time: float, end_time: float
     ) -> np.ndarray:
         """Return spike sample indices (absolute, in the recording's
-        sample index space) for one unit in [start_time, end_time).
+        sample index space) for one unit in the display-time window
+        [start_time, end_time).
 
-        The sample index space matches what Phy stores in
-        spike_times.npy: integer sample indices at the recording's
-        original sample rate (self.sr). No timestamps.npy awareness
-        here on purpose -- Phy doesn't know about timestamps.npy
-        either, so a units overlay is only meaningful in "elapsed
-        seconds" mode, same convention as the ripple detector.
+        Phy stores spike_times.npy as sample indices into the sorted
+        binary, i.e. the same index space as self.data. The window is
+        converted through the time base, so with timestamps loaded the
+        caller gets the spikes that are actually on screen; draw them
+        at self.sample_to_time(samples).
         """
         if getattr(self, "phy_data", None) is None:
             return np.array([], dtype=np.int64)
-        start_sample = int(start_time * self.sr)
-        end_sample = int(end_time * self.sr)
+        start_sample, end_sample = self.timebase.window_to_samples(start_time, end_time)
         return self.phy_data.spikes_for_unit_in_window(cluster_id, start_sample, end_sample)
 
     # ------------------------------------------------------------------
@@ -261,14 +294,9 @@ class TraceEngine:
         if not self.data_loaded:
             return None, None, None
         
-        if self.timestamps_loaded and self.timestamps is not None:
-            end_time = start_time + duration
-            start_idx = np.searchsorted(self.timestamps, start_time, side='left')
-            end_idx = np.searchsorted(self.timestamps, end_time, side='right')
-        else:
-            start_idx = max(0, int(start_time * self.sr))
-            end_idx = min(self.total_samples, int((start_time + duration) * self.sr))
-        
+        start_idx, end_idx = self.timebase.window_to_samples(
+            start_time, start_time + duration)
+
         if channels is not None:
             segment = self.data[start_idx:end_idx, channels].T
         else:
@@ -276,18 +304,9 @@ class TraceEngine:
         return segment, start_idx, end_idx
 
     def get_timestamps_in_range(self, start_time: float, end_time: float) -> np.ndarray:
-        """Get the timestamps within a time range."""
-        if self.timestamps_loaded and self.timestamps is not None:
-            start_idx = np.searchsorted(self.timestamps, start_time, side='left')
-            end_idx = np.searchsorted(self.timestamps, end_time, side='right')
-            return self.timestamps[start_idx:end_idx]
-        else:
-            # Generate from sampling rate
-            start_idx = int(start_time * self.sr)
-            end_idx = int(end_time * self.sr)
-            start_idx = max(0, start_idx)
-            end_idx = min(self.total_samples, end_idx)
-            return np.arange(start_idx, end_idx) / self.sr
+        """Display times of the samples within a display-time range."""
+        start_idx, end_idx = self.timebase.window_to_samples(start_time, end_time)
+        return self.timebase.sample_to_time(np.arange(start_idx, end_idx))
             
     # ------------------------------------------------------------------
     # Filtering (causal sosfilt + manual transient blanking)
@@ -377,26 +396,13 @@ class TraceEngine:
         with a second, potentially-drifting implementation of this same
         timestamps-vs-sample-rate branch.
         """
-        if self.timestamps_loaded and self.timestamps is not None:
-            start_idx = np.searchsorted(self.timestamps, start_time, side='left')
-            end_idx = np.searchsorted(self.timestamps, end_time, side='right')
-        else:
-            start_idx = int(start_time * self.sr)
-            end_idx = int(end_time * self.sr)
+        return self.timebase.window_to_samples(start_time, end_time)
 
-        start_idx = max(0, int(start_idx))
-        end_idx = min(self.data.shape[0] if self.data is not None else 0, int(end_idx))
-        return start_idx, end_idx
-
-    def sample_to_time(self, sample: int) -> float:
-        """Convert an absolute sample index to its time value, in the
-        same basis as get_channel_data's start_time/end_time (absolute
-        timestamp seconds if timestamps are loaded, else elapsed seconds
-        since recording start)."""
-        if self.timestamps_loaded and self.timestamps is not None:
-            idx = max(0, min(int(sample), len(self.timestamps) - 1))
-            return float(self.timestamps[idx])
-        return sample / self.sr
+    def sample_to_time(self, sample):
+        """Absolute sample index (scalar or array) -> display time
+        (timestamp seconds if timestamps are loaded, else elapsed
+        seconds since the first sample)."""
+        return self.timebase.sample_to_time(sample)
 
     def get_channel_data(self, channel: int, start_time: float, 
                         end_time: float) -> np.ndarray:
@@ -474,18 +480,13 @@ class TraceEngine:
         y_values = y_values[valid]
         return x_samples, y_values, start_idx, end_idx
 
-    def timestamp_to_sample(self, timestamp: float) -> int:
-        """Convert a timestamp value to a sample index."""
-        if self.timestamps_loaded and self.timestamps is not None:
-            return int(np.searchsorted(self.timestamps, timestamp, side='left'))
-        else:
-            return int(timestamp * self.sr)
+    def timestamp_to_sample(self, timestamp):
+        """Display time (scalar or array) -> first sample at or after
+        it, clipped to [0, total_samples]."""
+        return self.timebase.time_to_sample(timestamp, side="left")
 
 
 
     def get_time_range(self) -> tuple[float, float]:
-        """Get the valid time range for the loaded data."""
-        if self.timestamps_loaded and self.timestamps is not None:
-            return (self.timestamp_start, self.timestamp_end)
-        else:
-            return (0.0, self.total_duration)
+        """Valid display-time range for the loaded data."""
+        return (self.timebase.start, self.timebase.end)

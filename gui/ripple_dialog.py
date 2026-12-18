@@ -55,8 +55,34 @@ from PyQt6.QtWidgets import (
 
 
 from core.session_sidecar import save_sidecar, load_sidecar
-from core.ripple_detector import RippleDetector, RippleParams, RippleEvent
+from core.ripple_detector import RippleDetector, RippleParams, RippleEvent, exclusion_mask
 from core.csd import compute_csd as _compute_csd
+from core.provenance import build_provenance
+
+
+def ripple_input_signal(raw_data, probe_data, ch: int, start_idx: int, end_idx: int,
+                        sample_rate: float, use_csd: bool, csd_spacing: float):
+    """The 1-D signal ripple detection runs on for one channel, plus a
+    record of whether CSD was actually used. Shared by the detection
+    thread and the reload path so both use the same input.
+
+    Returns (signal, csd_status) where csd_status is
+    {"requested": bool, "used": bool, "reason"/neighbor info...}."""
+    signal = np.asarray(raw_data[start_idx:end_idx, ch], dtype=np.float64).reshape(-1)
+    status = {"requested": bool(use_csd), "used": False}
+    if use_csd:
+        csd_signal, info = _compute_csd(
+            ch, signal, raw_data, probe_data, start_idx, sample_rate,
+            distance_um=csd_spacing,
+        )
+        if info.get("used", False):
+            status.update(used=True,
+                          above_channel=info.get("above_channel"),
+                          below_channel=info.get("below_channel"),
+                          spacing_um=info.get("spacing"))
+            return csd_signal, status
+        status["reason"] = info.get("reason", "unknown")
+    return signal, status
 from core.ripple_export import export_ripples_to_csv, export_ripples_per_channel, read_ripples_from_csv
 from core.trace_engine import TraceEngine
 from gui.ripple_trace_view import RippleTraceViewWidget
@@ -109,14 +135,14 @@ class _DetectThread(QThread):
         self.csd_spacing = csd_spacing
         self.probe_data = probe_data
         
-        # Needed so the CSD branch can convert start_idx/end_idx back
-        # to the time values compute_csd_with_options expects. May be
-        # None when the caller doesn't use CSD; the CSD branch is only
-        # taken when use_csd is True, in which case the dialog always
-        # passes it.
+        # Kept for callers that pass it; the CSD branch now works on
+        # absolute samples and no longer needs the engine.
         self.engine = engine
         self.detector = RippleDetector()
         self.exclude_intervals = exclude_intervals or []
+        # Per-channel record of whether CSD was actually used (read by
+        # the dialog after finished_ok; written only by run()).
+        self.csd_status: dict[int, dict] = {}
 
     def run(self):
         try:
@@ -127,37 +153,16 @@ class _DetectThread(QThread):
 
             n_samples = end_idx - start_idx
 
-            exclude_mask = None
-            if self.exclude_intervals:
-                exclude_mask = np.zeros(n_samples, dtype=bool)
-                for lo, hi in self.exclude_intervals:
-                    rel_lo = max(0, lo - start_idx)
-                    rel_hi = min(n_samples - 1, hi - start_idx)
-                    if rel_lo <= rel_hi:
-                        exclude_mask[rel_lo:rel_hi + 1] = True
-                if not np.any(exclude_mask):
-                    exclude_mask = None
+            exclude_mask = exclusion_mask(n_samples, start_idx, self.exclude_intervals)
 
             results: dict[int, list[RippleEvent]] = {}
             signals_used: dict[int, np.ndarray] = {}
             for i, ch in enumerate(self.channels):
-                signal = self.raw_data[start_idx:end_idx, ch].flatten().astype(np.float64)
-
-                if self.use_csd:
-                    csd_signal, csd_info = _compute_csd(
-                        ch, signal, self.raw_data, self.probe_data,
-                        float(self.engine.sample_to_time(start_idx)),
-                        float(self.engine.sample_to_time(end_idx)),
-                        self.sample_rate,
-                        distance_um=self.csd_spacing,
-                    )
-                    if csd_info.get("used", False):
-                        signal = csd_signal
-                    else:
-                        print(f"[RIPPLE-DETECT] CH{ch}: CSD unavailable "
-                              f"({csd_info.get('reason', 'unknown')}); "
-                              f"falling back to raw signal.")
-                        signal = self.raw_data[start_idx:end_idx, ch].flatten().astype(np.float64)
+                signal, status = ripple_input_signal(
+                    self.raw_data, self.probe_data, ch, start_idx, end_idx,
+                    self.sample_rate, self.use_csd, self.csd_spacing,
+                )
+                self.csd_status[ch] = status
 
                 events = self.detector.detect(
                     signal, self.sample_rate, self.params, channel=ch,
@@ -216,6 +221,13 @@ class RippleDialog(QDialog):
         # inspector click, programmatic selectRow from _step_ripple).
         self._post_delete_anchor: int | None = None
         self._params: RippleParams | None = None
+        # Run state captured at Detect-click time (see _on_detect_clicked)
+        # and what the finished run actually used.
+        self._run_params: RippleParams | None = None
+        self._run_exclusions: list[tuple[int, int]] = []
+        self._exclusions_used: list[tuple[int, int]] = []
+        self._csd_status_by_channel: dict[int, dict] = {}
+        self._thresholds_by_channel: dict[int, dict] = {}
         self._open_rta_dialogs: list[RippleTriggeredAverageDialog] = []
         self._detect_n_samples = 0
 
@@ -333,14 +345,16 @@ class RippleDialog(QDialog):
         _pin_button(self.full_range_btn, min_width=90)
         col_pairs.append((None, self.full_range_btn))
 
+        # Defaults come from the core dataclass (single source).
+        _D = RippleParams()
         self.low_freq_spin = QDoubleSpinBox()
         self.low_freq_spin.setRange(1.0, 2000.0)
-        self.low_freq_spin.setValue(130.0)
+        self.low_freq_spin.setValue(_D.low_freq)
         col_pairs.append(("Band low (Hz)", self.low_freq_spin))
 
         self.high_freq_spin = QDoubleSpinBox()
         self.high_freq_spin.setRange(2.0, 2000.0)
-        self.high_freq_spin.setValue(230.0)
+        self.high_freq_spin.setValue(_D.high_freq)
         col_pairs.append(("Band high (Hz)", self.high_freq_spin))
 
         self.envelope_combo = QComboBox()
@@ -349,23 +363,23 @@ class RippleDialog(QDialog):
 
         self.peak_sd_spin = QDoubleSpinBox()
         self.peak_sd_spin.setRange(0.1, 50.0)
-        self.peak_sd_spin.setValue(4.0)
+        self.peak_sd_spin.setValue(_D.peak_threshold_sd)
         col_pairs.append(("Peak threshold (SD)", self.peak_sd_spin))
 
         self.boundary_sd_spin = QDoubleSpinBox()
         self.boundary_sd_spin.setRange(0.1, 50.0)
-        self.boundary_sd_spin.setValue(1.0)
+        self.boundary_sd_spin.setValue(_D.boundary_threshold_sd)
         col_pairs.append(("Boundary threshold (SD)", self.boundary_sd_spin))
 
         self.min_dur_spin = QDoubleSpinBox()
         self.min_dur_spin.setRange(0.0, 5000.0)
-        self.min_dur_spin.setValue(15.0)
+        self.min_dur_spin.setValue(_D.min_duration_ms or 0.0)
         self.min_dur_spin.setSpecialValueText("off")
         col_pairs.append(("Min duration (ms)", self.min_dur_spin))
 
         self.max_dur_spin = QDoubleSpinBox()
         self.max_dur_spin.setRange(0.0, 5000.0)
-        self.max_dur_spin.setValue(500.0)
+        self.max_dur_spin.setValue(_D.max_duration_ms or 0.0)
         self.max_dur_spin.setSpecialValueText("off")
         col_pairs.append(("Max duration (ms)", self.max_dur_spin))
 
@@ -374,7 +388,7 @@ class RippleDialog(QDialog):
 
         self.csd_spacing_spin = QDoubleSpinBox()
         self.csd_spacing_spin.setRange(1.0, 5000.0)
-        self.csd_spacing_spin.setValue(30.0)
+        self.csd_spacing_spin.setValue(_D.csd_spacing_um)
         col_pairs.append(("CSD spacing (\u00b5m)", self.csd_spacing_spin))
 
         self.exclude_theta_check = QCheckBox("Detect ripples outside theta only")
@@ -611,6 +625,7 @@ class RippleDialog(QDialog):
                         analysis_end_sample=int(self._sample_offset) + n,
                         channels=sorted({e.channel for e in flat}),
                         params=self._params,
+                        provenance=self._ripple_provenance(),
                     )
                 except Exception as exc:
                     print(f"[ripple-autosave] sidecar write failed: {exc}")
@@ -905,6 +920,39 @@ class RippleDialog(QDialog):
             channels_text=self.channel_edit.text().strip(),
         )
 
+    def _recompute_thresholds(self):
+        """Thresholds actually used per channel: same baseline rule as
+        RippleDetector.detect (exclusions removed from the baseline)."""
+        self._thresholds_by_channel = {}
+        if self._params is None:
+            return
+        for ch, envelope in self._envelope_by_channel.items():
+            mask = exclusion_mask(len(envelope), self._sample_offset, self._exclusions_used)
+            thr = self.detector.envelope_thresholds(envelope, self._params, mask)
+            if thr is not None:
+                self._thresholds_by_channel[ch] = thr
+
+    def _ripple_provenance(self) -> dict:
+        """Facts about the last detection for the sidecar."""
+        n = int(getattr(self, "_detect_n_samples", 0))
+        return build_provenance(
+            self.engine,
+            analysis_window_samples=[int(self._sample_offset), int(self._sample_offset) + n],
+            preprocessing={
+                "input": "per-channel CSD where used, else raw LFP (see csd)",
+                "ripple_filter": "Butterworth band-pass, zero-phase (sosfiltfilt)",
+                "envelope": self._params.envelope_method if self._params else None,
+                "display_filters_applied": False,
+            },
+            exclusions={
+                "theta_epochs_excluded": bool(self._exclusions_used),
+                "intervals": [[int(a), int(b)] for a, b in self._exclusions_used],
+                "interval_convention": "absolute samples, end inclusive",
+            },
+            thresholds={str(ch): v for ch, v in self._thresholds_by_channel.items()},
+            csd={str(ch): v for ch, v in self._csd_status_by_channel.items()},
+        )
+
     def _theta_global_exclusion_intervals(self) -> list[tuple[int, int]]:
         theta_epochs = getattr(self.trace_view, "theta_epochs", None)
         if not theta_epochs:
@@ -949,11 +997,16 @@ class RippleDialog(QDialog):
             QMessageBox.warning(self, "Invalid band", "Band low must be below band high.")
             return
 
+        # Everything that defines this run is captured NOW, at click
+        # time. Editing the panel while detection runs must not change
+        # what gets recorded as having been used.
         params = self._collect_params()
 
         exclude_intervals = []
         if self.exclude_theta_check.isChecked():
             exclude_intervals = self._theta_global_exclusion_intervals()
+        self._run_params = params
+        self._run_exclusions = list(exclude_intervals)
 
         self.detect_btn.setEnabled(False)
         self.detect_btn.setText("Detecting...")
@@ -1004,7 +1057,11 @@ class RippleDialog(QDialog):
         self.progress_label.setText("")
         self.events_by_channel = results
         self._signal_by_channel = signals_used
-        self._params = self._collect_params()
+        # Parameters/exclusions captured when Detect was clicked.
+        self._params = self._run_params
+        self._exclusions_used = list(self._run_exclusions)
+        thread = self._detect_thread
+        self._csd_status_by_channel = dict(getattr(thread, "csd_status", {}) or {})
 
         # Compute the ripple-band filtered signal and its envelope for
         # every detected channel once. Both are used for the overlay
@@ -1019,6 +1076,7 @@ class RippleDialog(QDialog):
             self._envelope_by_channel[ch] = self.detector.compute_envelope(
                 filtered, self.engine.sr, self._params
             )
+        self._recompute_thresholds()
 
         self._populate_summary_table()
         self._push_overlay_to_trace_view()
@@ -1059,6 +1117,12 @@ class RippleDialog(QDialog):
                 'peak_threshold_sd': self._params.peak_threshold_sd if self._params else None,
                 'boundary_threshold_sd': self._params.boundary_threshold_sd if self._params else None,
             }
+            # Absolute thresholds actually used by the detector (baseline
+            # excludes theta epochs when that option was on).
+            thr = self._thresholds_by_channel.get(ch)
+            if thr is not None:
+                render_context[ch]['peak_threshold'] = thr['peak_threshold']
+                render_context[ch]['boundary_threshold'] = thr['boundary_threshold']
 
         all_events.sort(key=lambda e: (e.channel, e.start_sample))
 
@@ -1451,6 +1515,7 @@ class RippleDialog(QDialog):
                         analysis_end_sample=analysis_end_sample,
                         channels=sorted(self.events_by_channel.keys()),
                         params=self._params,
+                        provenance=self._ripple_provenance(),
                     )
                 except Exception as exc:
                     print(f"[ripple-save] sidecar failed: {exc}")
@@ -1661,12 +1726,20 @@ class RippleDialog(QDialog):
         if analysis_end <= analysis_start:
             return
 
+        prov = sidecar.get("provenance") or {}
+        self._exclusions_used = [tuple(iv) for iv in prov.get("exclusions", {}).get("intervals", [])]
+        self._csd_status_by_channel = {}
         for ch in sidecar.get("channels", []):
             ch = int(ch)
             try:
-                signal = self.engine.data[analysis_start:analysis_end, ch] \
-                    .flatten().astype(np.float64)
-            except Exception as exc:
+                # Same input as detection: CSD when it was requested
+                # (it used to always reload the raw LFP here).
+                signal, status = ripple_input_signal(
+                    self.engine.data, self.probe_data, ch, analysis_start,
+                    analysis_end, self.engine.sr, p.use_csd, p.csd_spacing_um,
+                )
+                self._csd_status_by_channel[ch] = status
+            except (IndexError, ValueError) as exc:
                 print(f"[ripple-load] could not slice CH{ch}: {exc}")
                 continue
             try:
@@ -1682,6 +1755,7 @@ class RippleDialog(QDialog):
             self._signal_by_channel[ch] = signal
             self._filtered_by_channel[ch] = filtered
             self._envelope_by_channel[ch] = envelope
+        self._recompute_thresholds()
             
                         
     # ------------------------------------------------------------------

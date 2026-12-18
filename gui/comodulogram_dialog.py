@@ -355,7 +355,7 @@ class ComodulogramDialog(QDialog):
     # ------------------------------------------------------------------
 
     def _collect_params(self) -> ComodulogramParams:
-        return ComodulogramParams(
+        params = ComodulogramParams(
             channel=int(self.channel_spin.value()),
             start_time=float(self.start_spin.value()),
             end_time=float(self.end_spin.value()),
@@ -371,6 +371,11 @@ class ComodulogramDialog(QDialog):
             use_csd=bool(self.csd_check.isChecked()),
             csd_spacing=float(self.csd_spacing_spin.value()),
         )
+        # Resolve the display-time window to absolute samples once, here,
+        # through the engine's time base; the analyser uses these.
+        params.start_sample, params.end_sample = self.engine.get_time_window_sample_range(
+            params.start_time, params.end_time)
+        return params
 
     def _on_compute_clicked(self):
         if not self.engine.data_loaded:
@@ -594,6 +599,9 @@ class ComodulogramDialog(QDialog):
                 f"ch{csd_info['below_channel']}↓ "
                 f"(spacing {csd_info['spacing']:.0f}µm)"
             )
+        elif results.get("csd_requested"):
+            reason = (results.get("csd_info") or {}).get("reason", "unknown reason")
+            csd_str = f" | CSD requested but NOT used ({reason}): result is from the LFP"
 
         comod = results["comodulogram"]
         n_pairs = int(np.isfinite(comod).sum())

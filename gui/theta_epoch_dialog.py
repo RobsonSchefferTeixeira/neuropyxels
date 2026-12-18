@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core.theta_epoch_detector import ThetaEpochDetector, ThetaEpochParams, ThetaEpoch
+from core.provenance import build_provenance
 from core.trace_engine import TraceEngine
 from core.filters import bandpass_filter, notch_filter
 from core.analysis_folder import analysis_folder_for, ensure_analysis_folder
@@ -84,9 +85,9 @@ class _DetectThread(QThread):
     def _time_to_indices(self):
         """The dialog has already resolved the analysis window to
         absolute sample indices. Clip to the recording and return them
-        along with their elapsed-time equivalents (used only for the
-        info dict's start_time/end_time fields, which the dialog
-        consumes for display)."""
+        along with their elapsed-time equivalents (sample / sr). These
+        are *not* display time; the dialog converts sample_offset with
+        the engine's time base instead of using them."""
         start_idx = max(0, self.start_idx)
         end_idx = min(self.raw_data.shape[0], self.end_idx)
         return (
@@ -442,30 +443,32 @@ class ThetaEpochDialog(QDialog):
         grid.addWidget(self.range_info_label, 1, 0, 1, 7)
 
         # ---- Rest of the parameter grid starts at row 2 ----
-        self.theta_low_spin = QDoubleSpinBox(); self.theta_low_spin.setRange(1.0, 50.0); self.theta_low_spin.setValue(4.0)
+        # Defaults come from the core dataclass (single source; see F2).
+        _D = ThetaEpochParams()
+        self.theta_low_spin = QDoubleSpinBox(); self.theta_low_spin.setRange(1.0, 50.0); self.theta_low_spin.setValue(_D.theta_low)
         grid.addWidget(QLabel("Theta low (Hz):"), 2, 0); grid.addWidget(self.theta_low_spin, 2, 1)
-        self.theta_high_spin = QDoubleSpinBox(); self.theta_high_spin.setRange(2.0, 50.0); self.theta_high_spin.setValue(12.0)
+        self.theta_high_spin = QDoubleSpinBox(); self.theta_high_spin.setRange(2.0, 50.0); self.theta_high_spin.setValue(_D.theta_high)
         grid.addWidget(QLabel("Theta high (Hz):"), 2, 2); grid.addWidget(self.theta_high_spin, 2, 3)
-        self.delta_low_spin = QDoubleSpinBox(); self.delta_low_spin.setRange(0.1, 10.0); self.delta_low_spin.setValue(1.0)
+        self.delta_low_spin = QDoubleSpinBox(); self.delta_low_spin.setRange(0.1, 10.0); self.delta_low_spin.setValue(_D.delta_low)
         grid.addWidget(QLabel("Delta low (Hz):"), 2, 4); grid.addWidget(self.delta_low_spin, 2, 5)
 
-        self.delta_high_spin = QDoubleSpinBox(); self.delta_high_spin.setRange(0.5, 20.0); self.delta_high_spin.setValue(4.0)
+        self.delta_high_spin = QDoubleSpinBox(); self.delta_high_spin.setRange(0.5, 20.0); self.delta_high_spin.setValue(_D.delta_high)
         grid.addWidget(QLabel("Delta high (Hz):"), 3, 0); grid.addWidget(self.delta_high_spin, 3, 1)
-        self.ratio_spin = QDoubleSpinBox(); self.ratio_spin.setRange(0.1, 20.0); self.ratio_spin.setValue(4.0)
+        self.ratio_spin = QDoubleSpinBox(); self.ratio_spin.setRange(0.1, 20.0); self.ratio_spin.setValue(_D.ratio_threshold)
         grid.addWidget(QLabel("Ratio threshold:"), 3, 2); grid.addWidget(self.ratio_spin, 3, 3)
-        self.min_dur_spin = QDoubleSpinBox(); self.min_dur_spin.setRange(10.0, 5000.0); self.min_dur_spin.setValue(500.0); self.min_dur_spin.setSuffix(" ms")
+        self.min_dur_spin = QDoubleSpinBox(); self.min_dur_spin.setRange(10.0, 5000.0); self.min_dur_spin.setValue(_D.min_duration_ms); self.min_dur_spin.setSuffix(" ms")
         grid.addWidget(QLabel("Min duration:"), 3, 4); grid.addWidget(self.min_dur_spin, 3, 5)
 
-        self.merge_gap_spin = QDoubleSpinBox(); self.merge_gap_spin.setRange(0.0, 5000.0); self.merge_gap_spin.setValue(500.0); self.merge_gap_spin.setSuffix(" ms")
+        self.merge_gap_spin = QDoubleSpinBox(); self.merge_gap_spin.setRange(0.0, 5000.0); self.merge_gap_spin.setValue(_D.merge_gap_ms); self.merge_gap_spin.setSuffix(" ms")
         self.merge_gap_spin.setToolTip("Epochs separated by this gap or less are merged automatically and during manual editing.")
         self.merge_gap_spin.valueChanged.connect(self.mergeGapChanged.emit)
         grid.addWidget(QLabel("Minimum merge gap:"), 4, 0); grid.addWidget(self.merge_gap_spin, 4, 1)
 
-        self.power_window_spin = QDoubleSpinBox(); self.power_window_spin.setRange(50.0, 10000.0); self.power_window_spin.setSingleStep(50.0); self.power_window_spin.setValue(1000.0); self.power_window_spin.setSuffix(" ms")
+        self.power_window_spin = QDoubleSpinBox(); self.power_window_spin.setRange(50.0, 10000.0); self.power_window_spin.setSingleStep(50.0); self.power_window_spin.setValue(_D.power_window_ms); self.power_window_spin.setSuffix(" ms")
         self.power_window_spin.setToolTip("Window used to average instantaneous theta/delta power.")
         grid.addWidget(QLabel("Power window:"), 4, 2); grid.addWidget(self.power_window_spin, 4, 3)
 
-        self.power_overlap_spin = QDoubleSpinBox(); self.power_overlap_spin.setRange(0.0, 95.0); self.power_overlap_spin.setSingleStep(5.0); self.power_overlap_spin.setValue(50.0); self.power_overlap_spin.setSuffix(" %")
+        self.power_overlap_spin = QDoubleSpinBox(); self.power_overlap_spin.setRange(0.0, 95.0); self.power_overlap_spin.setSingleStep(5.0); self.power_overlap_spin.setValue(_D.power_overlap * 100.0); self.power_overlap_spin.setSuffix(" %")
         self.power_overlap_spin.setToolTip("Overlap between consecutive power-analysis windows.")
         grid.addWidget(QLabel("Power overlap:"), 4, 4); grid.addWidget(self.power_overlap_spin, 4, 5)
 
@@ -574,6 +577,7 @@ class ThetaEpochDialog(QDialog):
                         analysis_end_sample=int(self._sample_offset) + n,
                         channels=sorted({e.channel for e in self.epochs}),
                         params=params,
+                        provenance=self._theta_provenance(),
                     )
                 except Exception as exc:
                     print(f"[theta-epoch-autosave] sidecar write failed: {exc}")
@@ -618,6 +622,11 @@ class ThetaEpochDialog(QDialog):
                 "notch_freq": float(getattr(self.trace_view, "notch_freq", 50.0)),
                 "detrend": bool(getattr(self.trace_view, "detrend_enabled", False)),
             }
+
+        # Detection deliberately runs on the signal as displayed, i.e.
+        # with the trace view's global filters. Record exactly what was
+        # applied so the sidecar can reproduce it.
+        self._last_filter_settings = dict(filter_settings)
 
         # Convert the spinbox values (which are in the engine's current
         # time base -- clock if timestamps are loaded, elapsed
@@ -673,8 +682,10 @@ class ThetaEpochDialog(QDialog):
             return
         self.progress_bar.setValue(100)
         self.epochs = sorted(list(epochs), key=lambda e: (e.channel, e.start_sample))
-        self._detection_start_time = float(info.get("start_time", self.start_spin.value()))
         self._sample_offset = int(info.get("sample_offset", 0))
+        # Display time of the first analysed sample (timestamps-aware);
+        # the thread only knows samples, so convert here.
+        self._detection_start_time = float(self.engine.sample_to_time(self._sample_offset))
         self._detect_n_samples = int(info.get("n_samples", 0))
         self.start_spin.setValue(self._detection_start_time)
         self._populate_table()
@@ -960,12 +971,34 @@ class ThetaEpochDialog(QDialog):
                     analysis_end_sample=analysis_end_sample,
                     channels=sorted({e.channel for e in self.epochs}),
                     params=self._last_detection_params(),
+                    provenance=self._theta_provenance(),
                 )
             except Exception as exc:
                 print(f"[theta-epoch-save] sidecar failed: {exc}")
 
         self.status_label.setText(
             f"Saved {len(self.epochs)} epoch(s) to {folder}"
+        )
+
+    def _theta_provenance(self) -> dict:
+        """Facts about the last detection for the sidecar, including the
+        trace-view filters that were applied to the input signal."""
+        n = int(getattr(self, "_detect_n_samples", 0))
+        filt = getattr(self, "_last_filter_settings", None)
+        return build_provenance(
+            self.engine,
+            analysis_window_samples=[int(self._sample_offset), int(self._sample_offset) + n],
+            preprocessing={
+                "input": "raw LFP",
+                "display_filters_applied": bool(filt) and any(
+                    filt.get(k) for k in ("bandpass_enabled", "notch_enabled", "detrend")),
+                "display_filter_settings": filt,
+                "display_filter_note": (
+                    "Detection used the trace view's global filters active at "
+                    "Detect time (zero-phase band-pass order 4 / notch Q=30 / "
+                    "linear detrend over the whole analysis window)."
+                ),
+            },
         )
 
     def _last_detection_params(self):

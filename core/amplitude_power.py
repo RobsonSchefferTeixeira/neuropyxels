@@ -34,12 +34,19 @@ from scipy.signal import (
     butter, sosfiltfilt, hilbert, detrend, iirnotch, tf2sos, decimate,
 )
 
+from core.timebase import resolve_sample_window
+
 
 @dataclass
 class AmplitudePowerParams:
     """Defaults match the original AmplitudeAnalyzer's __init__ defaults."""
     start_time: float = 0.0
     end_time: float = 10.0
+    # Absolute sample window [start_sample, end_sample). Set by the GUI
+    # from the engine's time base; when None, start_time/end_time are
+    # elapsed seconds from the first sample (see core/timebase.py).
+    start_sample: int | None = None
+    end_sample: int | None = None
     low_freq: float = 4.0
     high_freq: float = 12.0
     method: str = "bandpower"   # "bandpower" (RMS) or "hilbert" (envelope mean)
@@ -81,12 +88,7 @@ class AmplitudePowerAnalyzer:
         """
         sr = sample_rate
 
-        start_idx = max(0, int(params.start_time * sr))
-        end_idx = min(raw_data.shape[0], int(params.end_time * sr))
-        if start_idx >= end_idx:
-            raise ValueError(
-                f"Invalid time range: start_idx={start_idx} >= end_idx={end_idx}"
-            )
+        start_idx, end_idx = resolve_sample_window(params, sr, raw_data.shape[0])
 
         if len(self.channels) == 0:
             raise ValueError("No channels available on this probe.")
@@ -141,11 +143,13 @@ class AmplitudePowerAnalyzer:
         else:
             raise ValueError("method must be 'bandpower' or 'hilbert'.")
 
-        if np.any(np.isnan(values)):
-            values = np.nan_to_num(values)
+        # NaN (e.g. a channel whose filter output was invalid) stays NaN:
+        # turning it into 0 would draw it as "no power" on the map.
+        n_invalid = int(np.count_nonzero(~np.isfinite(values)))
 
         return {
             "values": values,
+            "n_invalid": n_invalid,
             "channels": self.channels,
             "xcoords": self.xcoords,
             "ycoords": self.ycoords,

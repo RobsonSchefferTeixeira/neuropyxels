@@ -39,6 +39,17 @@ If either above or below is missing, CSD is unavailable for this
 channel at this distance. This happens for edge channels and at gaps
 in the probe.
 
+Time window
+-----------
+compute() takes the absolute sample index of center_signal[0]. The
+neighbors are read over exactly the same samples,
+[start_sample, start_sample + len(center_signal)). It used to take
+start/end *times* and convert them with t * sample_rate, which read the
+neighbors from the wrong place whenever timestamps.npy was loaded
+(display times then start at the Open Ephys clock, not at 0). Callers
+that work in display time must convert with TraceEngine /
+core.timebase.TimeBase, never with t * sample_rate.
+
 No GUI dependency.
 """
 
@@ -191,9 +202,9 @@ class CSDComputer:
         center_channel: int,
         center_signal: np.ndarray,
         raw_data,
-        start_time: float,
-        end_time: float,
+        start_sample: int,
         sample_rate: float,
+        *,
         distance_um: float = DEFAULT_CSD_DISTANCE_UM,
         conductivity: float = DEFAULT_CONDUCTIVITY,
         band_low: float = 0.0,
@@ -205,13 +216,13 @@ class CSDComputer:
         ----------
         center_channel : int
         center_signal : 1-D ndarray
-            The center channel's raw trace over [start_time, end_time).
+            The center channel's raw trace, at the original sample rate,
+            starting at absolute sample start_sample.
         raw_data : (n_samples, n_channels)
             Full source array (memmap ok). Used to fetch the above and
-            below neighbor traces over the same window.
-        start_time, end_time : float
-            In the engine's current time base (timestamps-aware if
-            timestamps are loaded).
+            below neighbor traces over the same samples.
+        start_sample : int
+            Absolute sample index of center_signal[0].
         sample_rate : float
             Original sample rate of raw_data.
         distance_um : float
@@ -302,29 +313,20 @@ class CSDComputer:
                 ),
             }
 
-        start_idx = max(0, int(start_time * sample_rate))
-        end_idx = min(raw_data.shape[0], int(end_time * sample_rate))
-        if start_idx >= end_idx:
+        center = np.asarray(center_signal, dtype=np.float64).reshape(-1)
+        start_idx = int(start_sample)
+        end_idx = start_idx + center.size
+        if start_idx < 0 or end_idx > raw_data.shape[0] or center.size < 2:
             return center_signal, {
                 "used": False,
-                "reason": f"invalid sample range [{start_idx}, {end_idx})",
+                "reason": (
+                    f"sample range [{start_idx}, {end_idx}) is outside the "
+                    f"recording (0..{raw_data.shape[0]}) or too short"
+                ),
             }
 
-        above_signal = raw_data[start_idx:end_idx, above_ch].flatten().astype(np.float64)
-        below_signal = raw_data[start_idx:end_idx, below_ch].flatten().astype(np.float64)
-        center = np.asarray(center_signal, dtype=np.float64)
-
-        # Length safety: center may have been filtered/decimated by the
-        # caller. Use the shortest length so all three line up.
-        n = min(center.size, above_signal.size, below_signal.size)
-        if n < 2:
-            return center_signal, {
-                "used": False,
-                "reason": f"insufficient samples ({n})",
-            }
-        center = center[:n]
-        above_signal = above_signal[:n]
-        below_signal = below_signal[:n]
+        above_signal = np.asarray(raw_data[start_idx:end_idx, above_ch], dtype=np.float64).reshape(-1)
+        below_signal = np.asarray(raw_data[start_idx:end_idx, below_ch], dtype=np.float64).reshape(-1)
 
         band_applied = False
         nyq = sample_rate / 2.0
@@ -371,9 +373,9 @@ def compute_csd(
     center_signal: np.ndarray,
     raw_data,
     probe_data: dict,
-    start_time: float,
-    end_time: float,
+    start_sample: int,
     sample_rate: float,
+    *,
     distance_um: float = DEFAULT_CSD_DISTANCE_UM,
     conductivity: float = DEFAULT_CONDUCTIVITY,
     band_low: float = 0.0,
@@ -384,7 +386,7 @@ def compute_csd(
     call .compute() directly to avoid re-parsing the probe geometry."""
     return CSDComputer(probe_data).compute(
         center_channel, center_signal, raw_data,
-        start_time, end_time, sample_rate,
+        start_sample, sample_rate,
         distance_um=distance_um, conductivity=conductivity,
         band_low=band_low, band_high=band_high,
     )
@@ -395,15 +397,15 @@ def csd_signal(
     center_signal: np.ndarray,
     raw_data,
     probe_data: dict,
-    start_time: float,
-    end_time: float,
+    start_sample: int,
     sample_rate: float,
+    *,
     distance_um: float = DEFAULT_CSD_DISTANCE_UM,
 ) -> np.ndarray | None:
     """Return the CSD trace, or None when CSD is not computable."""
     csd, info = compute_csd(
         center_channel, center_signal, raw_data, probe_data,
-        start_time, end_time, sample_rate, distance_um=distance_um,
+        start_sample, sample_rate, distance_um=distance_um,
     )
     if not info.get("used", False):
         return None

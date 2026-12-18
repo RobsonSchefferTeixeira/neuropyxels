@@ -524,8 +524,14 @@ class RippleTraceViewWidget(ThetaCycleTraceViewWidget):
                                    plot_width: float, max_points: int,
                                    to_y, color: QColor, width: float = 1.0):
         n_total = len(array)
-        first_idx = int(np.ceil((start_time - sample_offset / sample_rate) * sample_rate))
-        last_idx = int(np.floor((end_time - sample_offset / sample_rate) * sample_rate))
+        # Visible window -> absolute samples through the engine's time
+        # base, then relative to the array's first sample. The old
+        # (start_time - offset/sr) * sr form mixed display time with
+        # elapsed time and sliced the wrong part of the array whenever
+        # timestamps.npy was loaded.
+        abs_first, abs_end = self.engine.get_time_window_sample_range(start_time, end_time)
+        first_idx = abs_first - int(sample_offset)
+        last_idx = abs_end - 1 - int(sample_offset)
         first_idx = max(0, first_idx)
         last_idx = min(n_total - 1, last_idx)
         if first_idx > last_idx:
@@ -548,11 +554,7 @@ class RippleTraceViewWidget(ThetaCycleTraceViewWidget):
         # per-sample Python call over potentially hundreds of
         # thousands of samples.
         global_samples = (sample_offset + sample_indices).astype(np.int64)
-        if self.engine.timestamps_loaded and self.engine.timestamps is not None:
-            idx = np.clip(global_samples, 0, len(self.engine.timestamps) - 1)
-            times_plot = self.engine.timestamps[idx].astype(np.float64)
-        else:
-            times_plot = global_samples.astype(np.float64) / float(self.engine.sr)
+        times_plot = np.asarray(self.engine.sample_to_time(global_samples), dtype=np.float64)
         x = plot_left + ((times_plot - start_time) / (end_time - start_time)) * plot_width
         y = to_y(data_slice)
         y = np.clip(y, plot_top, plot_bottom)
@@ -632,15 +634,24 @@ class RippleTraceViewWidget(ThetaCycleTraceViewWidget):
                 )
 
                 if self.show_ripple_thresholds:
-                    peak_sd = ctx.get("peak_threshold_sd")
-                    boundary_sd = ctx.get("boundary_threshold_sd")
-                    if peak_sd is not None or boundary_sd is not None:
+                    # Prefer the absolute thresholds the detector actually
+                    # used (their baseline excludes theta epochs when that
+                    # option was on). Fall back to mean + k*SD of the
+                    # whole envelope only for contexts that lack them.
+                    if ctx.get("peak_threshold") is not None:
+                        levels = [ctx.get("peak_threshold"), ctx.get("boundary_threshold")]
+                    else:
+                        levels = [
+                            None if k is None else mean_env + float(k) * sd_env
+                            for k in (ctx.get("peak_threshold_sd"), ctx.get("boundary_threshold_sd"))
+                        ]
+                    if any(v is not None for v in levels):
                         painter.save()
                         painter.setPen(QPen(QColor("#ff6666"), 1.0, Qt.PenStyle.DashLine))
-                        for sd in (peak_sd, boundary_sd):
-                            if sd is None:
+                        for level in levels:
+                            if level is None:
                                 continue
-                            y = env_to_y(mean_env + float(sd) * sd_env)
+                            y = env_to_y(float(level))
                             if plot_top <= y <= plot_bottom:
                                 painter.drawLine(int(plot_left), int(y), int(plot_right), int(y))
                         painter.restore()

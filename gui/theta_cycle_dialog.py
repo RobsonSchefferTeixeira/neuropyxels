@@ -48,6 +48,7 @@ from core.analysis_folder import (
     analysis_folder_for, ensure_analysis_folder,
 )
 from core.session_sidecar import save_sidecar, load_sidecar
+from core.provenance import build_provenance
 from core.theta_cycle_detector import (
     ThetaCycleDetector, ThetaCycleParams, ThetaCycle,
     LANDMARK_NAMES_BY_MODE, VALID_CYCLE_START_EDGES,
@@ -1306,6 +1307,7 @@ class ThetaCycleDialog(QDialog):
                     channels=sorted(self.cycles_by_channel.keys()),
                     params=self._last_params_for_sidecar,
                     landmark_names=self._current_export_landmark_names(),
+                    provenance=build_provenance(self.engine),
                 )
             except Exception as exc:
                 print(f"[theta-cycle-save] sidecar failed: {exc}")
@@ -1652,6 +1654,7 @@ class ThetaCycleDialog(QDialog):
                     channels=sorted(self.cycles_by_channel.keys()),
                     params=self._last_params_for_sidecar,
                     landmark_names=self._current_export_landmark_names(),
+                    provenance=build_provenance(self.engine),
                 )
             except Exception as exc:
                 print(f"[theta-cycle-autosave] sidecar write failed: {exc}")

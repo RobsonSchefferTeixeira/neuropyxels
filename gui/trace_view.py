@@ -2520,17 +2520,8 @@ class TraceViewWidget(QWidget):
     # Data
     # ------------------------------------------------------------------
 
-    def _sample_to_time(self, sample: int) -> float:
-        if self.engine.timestamps_loaded and self.engine.timestamps is not None:
-            sample = max(0, min(sample, len(self.engine.timestamps) - 1))
-            return float(self.engine.timestamps[sample])
-        return sample / self.engine.sr
-
-    def _time_to_sample(self, time: float) -> int:
-        if self.engine.timestamps_loaded and self.engine.timestamps is not None:
-            idx = int(np.searchsorted(self.engine.timestamps, time, side='left'))
-            return max(0, min(idx, len(self.engine.timestamps) - 1))
-        return int(time * self.engine.sr)
+    # Seconds <-> samples: use self.engine.sample_to_time /
+    # timestamp_to_sample / get_time_window_sample_range (core/timebase.py).
 
     def _invalidate_cache(self):
         self._cached_data = None
@@ -2625,7 +2616,7 @@ class TraceViewWidget(QWidget):
                     if filtered is not None:
                         traces.append({'mode': 'filtered', 'data': filtered, 'gain': opts.filtered_gain})
                 if opts.show_csd and not opts.csd_band_invalid():
-                    csd = self._compute_channel_csd(ch, raw, opts, end_time)
+                    csd = self._compute_channel_csd(ch, raw, opts, start_idx)
                     if csd is not None:
                         traces.append({'mode': 'csd', 'data': csd, 'gain': opts.csd_gain})
                 data[ch] = traces
@@ -2757,14 +2748,16 @@ class TraceViewWidget(QWidget):
         return center, half_range
 
 
-    def _compute_channel_csd(self, channel, raw, opts, end_time):
-        """Per-channel CSD using the shared core.csd implementation."""
+    def _compute_channel_csd(self, channel, raw, opts, start_idx):
+        """Per-channel CSD using the shared core.csd implementation.
+        `raw` starts at absolute sample `start_idx` (from the engine's
+        time base), so the neighbors are read over the same samples."""
         if self._csd_computer is None:
             return None
         try:
             csd_signal, info = self._csd_computer.compute(
                 channel, raw, self.engine.data,
-                self.start_time, end_time, self.engine.sr,
+                start_idx, self.engine.sr,
                 distance_um=opts.csd_distance,
                 band_low=opts.csd_low,
                 band_high=opts.csd_high,
@@ -3179,9 +3172,9 @@ class TraceViewWidget(QWidget):
             if spikes.size == 0:
                 continue
 
-            # Convert absolute spike samples to seconds (elapsed-time
-            # convention, same as the ripple detector).
-            spike_times = spikes.astype(np.float64) / float(self.engine.sr)
+            # Absolute spike samples -> display time (timestamps-aware),
+            # the same basis as start_time/end_time.
+            spike_times = np.asarray(self.engine.sample_to_time(spikes), dtype=np.float64)
             x_ratios = (spike_times - start_time) / (end_time - start_time)
             x_pixels = plot_left + x_ratios * plot_width
 
@@ -3394,7 +3387,7 @@ class TraceViewWidget(QWidget):
                             self._spike_recolor_overflow_warned = True
                         spikes = spikes[: self._spike_recolor_cap_windows]
 
-                    spike_times = spikes.astype(np.float64) / float(self.engine.sr)
+                    spike_times = np.asarray(self.engine.sample_to_time(spikes), dtype=np.float64)
                     x_centers = (
                         plot_left
                         + ((spike_times - start_time) / (end_time - start_time))
@@ -3629,6 +3622,46 @@ class TraceViewWidget(QWidget):
         y_out = y_out[valid]
         x_ratios = x_out / max(1, n - 1)
         return y_out, x_ratios  
+
+    def _draw_depth_scale(self, painter: QPainter, rect: QRectF, data=None):
+        """Label each displayed lane with its channel's depth (probe y
+        coordinate, µm) at the right edge of the plot. Labels are
+        thinned so they never overlap. Nothing is drawn for EEG
+        montages (positions there are schematic, not depths).
+
+        Was called from paintEvent but never defined, so turning on
+        "Show depth scale" raised inside paintEvent."""
+        if self.probe_layout == "eeg" or not self.channel_depths:
+            return
+        display_channels = self.get_display_order()
+        if not display_channels:
+            return
+        plot_left, plot_right, plot_bottom = self._get_plot_bounds()
+        plot_top = rect.top()
+        plot_height = plot_bottom - plot_top
+        if plot_height <= 0:
+            return
+        channel_height = plot_height / len(display_channels)
+
+        font = QFont()
+        font.setPointSize(7)
+        painter.save()
+        painter.setFont(font)
+        painter.setPen(QColor("#9e9e9e"))
+        text_h = painter.fontMetrics().height()
+        step = max(1, int(np.ceil(text_h / max(channel_height, 1e-6))))
+        for row in range(0, len(display_channels), step):
+            depth = self.channel_depths.get(display_channels[row])
+            if depth is None:
+                continue
+            y_center = (plot_bottom - (row + 0.5) * channel_height
+                        + self._channel_offset * channel_height)
+            if y_center < plot_top or y_center > plot_bottom:
+                continue
+            label = f"{float(depth):.0f} µm"
+            w = painter.fontMetrics().horizontalAdvance(label)
+            painter.drawText(int(plot_right - w - 4), int(y_center + text_h / 3), label)
+        painter.restore()
 
     def _draw_time_axis(self, painter: QPainter, rect: QRectF):
         painter.setPen(QColor("#888888"))

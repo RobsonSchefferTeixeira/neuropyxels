@@ -279,10 +279,14 @@ class AmplitudePowerDialog(QDialog):
     # ------------------------------------------------------------------
 
     def _sync_time_range_from_engine(self):
+        # Display time (timestamp seconds if timestamps.npy is loaded,
+        # else elapsed seconds) -- the same values the trace view shows.
         if self.engine.data_loaded:
-            self.start_spin.setRange(0.0, self.engine.total_duration)
-            self.end_spin.setRange(0.01, self.engine.total_duration)
-            self.end_spin.setValue(min(10.0, self.engine.total_duration))
+            t_min, t_max = self.engine.get_time_range()
+            self.start_spin.setRange(t_min, t_max)
+            self.end_spin.setRange(t_min + 0.01, t_max)
+            self.start_spin.setValue(t_min)
+            self.end_spin.setValue(t_min + min(10.0, t_max - t_min))
 
     def _draw_geometry_only(self):
         """Show electrode positions in neutral gray before any compute,
@@ -329,7 +333,7 @@ class AmplitudePowerDialog(QDialog):
     # ------------------------------------------------------------------
 
     def _collect_params(self) -> AmplitudePowerParams:
-        return AmplitudePowerParams(
+        params = AmplitudePowerParams(
             start_time=self.start_spin.value(),
             end_time=self.end_spin.value(),
             low_freq=self.low_freq_spin.value(),
@@ -338,6 +342,11 @@ class AmplitudePowerDialog(QDialog):
             target_sr=self.target_sr_spin.value(),
             notch_freq=50.0 if self.notch_check.isChecked() else None,
         )
+        # Resolve the display-time window to absolute samples once, here,
+        # through the engine's time base; the analyser uses these.
+        params.start_sample, params.end_sample = self.engine.get_time_window_sample_range(
+            params.start_time, params.end_time)
+        return params
 
     def _on_compute_clicked(self):
         if not self.engine.data_loaded:
@@ -402,9 +411,12 @@ class AmplitudePowerDialog(QDialog):
             print(f"[spatial-power] colormap unavailable: {exc}")
             return
         
-        norm = np.clip((values - vmin) / (vmax - vmin), 0.0, 1.0)
+        finite = np.isfinite(values)
+        norm = np.clip((np.where(finite, values, vmin) - vmin) / (vmax - vmin), 0.0, 1.0)
         colors = cmap.map(norm, mode="qcolor")
-        brushes = [pg.mkBrush(c) for c in colors]
+        # Invalid values are drawn grey, not as the colormap minimum.
+        brushes = [pg.mkBrush(c) if ok else pg.mkBrush((90, 90, 90, 160))
+                   for c, ok in zip(colors, finite)]
         pens = [pg.mkPen((0, 0, 0, 120), width=0.5) for _ in colors]
 
         # Cache base brushes/pens for the hover-outline logic. The
@@ -431,7 +443,8 @@ class AmplitudePowerDialog(QDialog):
             f"{params.low_freq:.1f}-{params.high_freq:.1f} Hz  |  "
             f"Method: {params.method}  |  "
             f"{params.start_time:.2f}s\u2013{params.end_time:.2f}s  |  "
-            f"Range: {vmin:.3g} \u2013 {vmax:.3g}"
+            f"Range: {vmin:.3g} \u2013 {vmax:.3g} (ADC counts)"
+            + (f"  |  {result['n_invalid']} invalid (grey)" if result.get("n_invalid") else "")
         )
 
     def _on_hover(self, plot_item, points, ev):

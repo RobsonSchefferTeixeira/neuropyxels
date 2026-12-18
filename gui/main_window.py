@@ -281,8 +281,11 @@ class TraceStylePanel(QWidget):
             self.trace_view.set_animation_speed(value)
 
     def update_channels(self):
-        """Public method to update channel list when selection changes."""
-        self._update_channel_combo()
+        """Called when the probe/channel set changes. The style panel
+        has no per-channel widgets, so there is nothing to refresh.
+        (It used to call a non-existent _update_channel_combo, which
+        raised AttributeError when a probe definition was registered.)"""
+        return
 
 
 class MainWindow(QMainWindow):
@@ -459,7 +462,7 @@ class MainWindow(QMainWindow):
         tv.full_probe_shanks = {}
         tv.full_probe_xcoords = {}
         tv._probe_data = None
-        tv._csd_analyzer = None
+        tv._csd_computer = None
 
         tv._ruler_bar_y_fraction = 0.30
         tv._ruler_drag_origin_bar_y_fraction = None
@@ -881,8 +884,8 @@ class MainWindow(QMainWindow):
             )
             return
 
-        sr = float(self.engine.sr)
-        spike_times = spikes.astype(np.float64) / sr
+        # Display time (timestamps-aware), same basis as trace_view.start_time.
+        spike_times = np.asarray(self.engine.sample_to_time(spikes), dtype=np.float64)
 
         # Current center of the visible window, in seconds.
         center_time = (
@@ -1028,29 +1031,7 @@ class MainWindow(QMainWindow):
             )
 
         # Push depth info to the trace view for the new channel set.
-        if self._current_probe_key and self._probes:
-            probe_data = self._probes["probes"][self._current_probe_key]
-            depths = dict(zip(
-                probe_data["coordinates"]["channels"],
-                probe_data["coordinates"]["y"],
-            ))
-            self.trace_view.set_channel_depths(depths)
-            xcoords = dict(zip(
-                probe_data["coordinates"]["channels"],
-                probe_data["coordinates"]["x"],
-            ))
-            self.trace_view.set_channel_xcoords(xcoords)
-            shank_ids = (
-                probe_data.get("shanks", {}).get("ids")
-                or [0] * len(probe_data["coordinates"]["channels"])
-            )
-            shank_map = dict(zip(
-                probe_data["coordinates"]["channels"], shank_ids
-            ))
-            self.trace_view.set_channel_shanks(shank_map)
-            self.trace_view.set_full_probe_geometry(
-                depths, shank_map, xcoords
-            )
+        self._push_full_probe_geometry_to_trace_view()
 
         self._update_status(
             f"Focus mode: unit {unit_id} (CH{center_ch}) — "
@@ -1824,9 +1805,6 @@ class MainWindow(QMainWindow):
         self._push_full_probe_geometry_to_trace_view()
               
     def _push_full_probe_geometry_to_trace_view(self):
-        if not self._current_probe_key or not self._probes:
-            return
-        
         """Push the entire probe's depth/shank/x geometry into the
         trace view, so features that need to reason about the probe as
         a whole (CSD neighbor lookup, focus-mode neighborhoods) work
@@ -1889,16 +1867,26 @@ class MainWindow(QMainWindow):
                 "a continuous.dat."
             )
             return
-        if n_channels is None and self._current_probe_key:
+        dtype = np.int16
+        if self._current_probe_key:
             probe_data = self._probes["probes"][self._current_probe_key]
-            n_channels = len(probe_data["coordinates"]["channels"]) or self.engine.n_channels
-        if sample_rate is None and self._current_probe_key:
-            probe_data = self._probes["probes"][self._current_probe_key]
-            sample_rate = probe_data.get("sample_rate") or self.engine.sr
+            # Columns per sample in the .dat = the stream's channel count
+            # (settings.xml STREAM channel_count / definition n_channels),
+            # NOT the number of electrode coordinates: the binary can
+            # carry extra ADC/sync columns that have no position.
+            if n_channels is None:
+                n_channels = (int(probe_data.get("channel_count") or 0)
+                              or len(probe_data["coordinates"]["channels"])
+                              or self.engine.n_channels)
+            if sample_rate is None:
+                sample_rate = probe_data.get("sample_rate") or self.engine.sr
+            # Custom definitions may declare float32/int32 data.
+            dtype = np.dtype(probe_data.get("dtype") or "int16")
 
         new_engine = TraceEngine(
             n_channels=n_channels or self.engine.n_channels,
             sample_rate=sample_rate or self.engine.sr,
+            dtype=dtype,
         )
 
         try:
@@ -1913,17 +1901,16 @@ class MainWindow(QMainWindow):
         self._install_engine(
             new_engine,
             f"Loaded {path.name}  —  {new_engine.total_duration:.1f}s, "
-            f"{new_engine.n_channels} channels @ {new_engine.sr:.0f} Hz",
+            f"{new_engine.n_channels} channels @ {new_engine.sr:.0f} Hz, "
+            f"{np.dtype(new_engine.dtype).name} (values in ADC counts)",
         )
+        if getattr(new_engine, "load_warning", None):
+            QMessageBox.warning(self, "Check the channel count", new_engine.load_warning)
 
     def _close_data_dialogs(self):
         """Close every analysis dialog: they hold the previous engine."""
-        for dialogs in (self._open_pac_dialogs, self._open_power_dialogs,
-                        self._open_ripple_dialogs, self._open_psd_dialogs,
-                        self._open_theta_cycle_dialogs, self._open_theta_dialogs,
-                        self._open_comodulogram_dialogs):
-            for dialog in list(dialogs):
-                dialog.close()
+        for dialog in self._all_data_dialogs():
+            dialog.close()
 
     def _install_engine(self, new_engine: TraceEngine, status: str):
         """Make `new_engine` the app's data source: close dialogs tied
@@ -2252,83 +2239,15 @@ class MainWindow(QMainWindow):
             f"Open Data to load the corresponding continuous.dat."
         )
 
-    def load_data_file_with_definition(self, defn: ProbeDefinition, path: Path):
-        """Load a raw continuous.dat against a hand-authored (or
-        imported) probe definition, bypassing the settings.xml
-        machinery entirely.
-
-        Registers the probe first (via _register_probe_definition),
-        then loads the dat. If the dat load fails, the probe stays
-        registered -- the map and menu items remain usable, and the
-        user can retry with a different file.
-        """
-        if not self._register_probe_definition(defn):
-            return
-
-        probe_data = defn.to_probe_data_dict()  # already validated above
-
-        new_engine = TraceEngine(
-            n_channels=int(defn.n_channels),
-            sample_rate=float(defn.sample_rate),
-            dtype=np.dtype(defn.dtype),
-        )
-        try:
-            new_engine.load_data_file(path)
-        except Exception as exc:
-            QMessageBox.critical(
-                self, "Failed to load data",
-                f"Could not load {path.name} against definition "
-                f"'{defn.name}':\n\n{exc}"
-            )
-            return
-
-        # Close any open analysis dialogs (they were tied to the old data).
-        for dialog in list(self._open_pac_dialogs):
-            dialog.close()
-        for dialog in list(self._open_power_dialogs):
-            dialog.close()
-        for dialog in list(self._open_ripple_dialogs):
-            dialog.close()
-        for dialog in list(self._open_theta_cycle_dialogs):
-            dialog.close()
-
-
-
-        self.engine = new_engine
-        self.trace_view.set_data_source(self.engine)
-        self.trace_view.clear_theta_epochs()
-        
-
-        # Push the full probe geometry so CSD, depth sorting, and focus
-        # neighborhoods are ready as soon as channels are picked.
-        depths = dict(zip(
-            probe_data["coordinates"]["channels"],
-            probe_data["coordinates"]["y"],
-        ))
-        xcoords = dict(zip(
-            probe_data["coordinates"]["channels"],
-            probe_data["coordinates"]["x"],
-        ))
-        shank_ids = (
-            probe_data.get("shanks", {}).get("ids")
-            or [0] * len(probe_data["coordinates"]["channels"])
-        )
-        shank_map = dict(zip(
-            probe_data["coordinates"]["channels"], shank_ids
-        ))
-        self.trace_view.set_full_probe_geometry(depths, shank_map, xcoords)
-
-        self._update_analysis_actions_enabled()
-
-        self._update_status(
-            f"Loaded {path.name} against custom definition '{defn.name}'  —  "
-            f"{new_engine.total_duration:.1f}s, {new_engine.n_channels} "
-            f"channels @ {new_engine.sr:.0f} Hz ({defn.dtype})"
-        )
-
-
     def _on_open_timestamps(self):
-        """Open a timestamps.npy file."""
+        """Attach a timestamps.npy to the loaded recording.
+
+        Timestamps change only how times are *displayed* (core/timebase.py);
+        events and analysis windows are absolute samples and do not
+        move. So everything that holds a time value -- the trace view's
+        start and every open dialog's time fields -- is converted
+        sample-anchored: old display time -> sample -> new display time.
+        """
         if not self.engine.data_loaded:
             QMessageBox.warning(self, "No data loaded",
                             "Load a continuous.dat file first.")
@@ -2341,53 +2260,64 @@ class MainWindow(QMainWindow):
         if not path_str:
             return
 
+        # Remember positions as samples, in the current time base.
+        view_sample = self.engine.timestamp_to_sample(self.trace_view.start_time)
+        dialog_samples = []
+        for dialog in self._all_data_dialogs():
+            spins = [getattr(dialog, name, None) for name in ("start_spin", "end_spin")]
+            if all(spin is not None for spin in spins):
+                dialog_samples.append(
+                    (dialog, [self.engine.timestamp_to_sample(sp.value()) for sp in spins]))
+
         try:
             success = self.engine.load_timestamps(Path(path_str))
-            if success:
-                self._update_status(
-                    f"Loaded timestamps from {Path(path_str).name}"
-                )
-                self.trace_view._invalidate_cache()
-                self.trace_view._update_time_labels()
-                self.trace_view.update()
-                # import pdb
-                # pdb.set_trace()
-
-                # Repopulate any open analysis dialogs that display
-                # time values derived from the engine's time base, so
-                # a timestamps file loaded AFTER a detection (or after
-                # a CSV load) is reflected on their tables immediately.
-                # Notify every open dialog that the engine's time base
-                # changed. Dialogs that display time values (epochs,
-                # cycles) re-sync their spinbox bounds and repopulate
-                # their tables, so both the *_s columns and the
-                # available-range labels follow the timestamps file
-                # without the user having to reopen the dialog.
-                for dialog in self._open_theta_dialogs:
-                    try:
-                        dialog.on_engine_time_base_changed()
-                    except Exception:
-                        pass
-                for dialog in self._open_theta_cycle_dialogs:
-                    try:
-                        dialog.on_engine_time_base_changed()
-                    except Exception:
-                        pass
-                for dialog in self._open_ripple_dialogs:
-                    try:
-                        dialog.on_engine_time_base_changed()
-                    except Exception:
-                        pass
-            else:
-                QMessageBox.warning(
-                    self, "Invalid timestamps",
-                    "Timestamps file doesn't match data length or is invalid."
-                )
-        except Exception as exc:
+        except (OSError, ValueError) as exc:
             QMessageBox.critical(
                 self, "Failed to load timestamps",
                 f"Could not load timestamps file:\n\n{exc}"
             )
+            return
+        if not success:
+            reason = self.engine.timestamps_error or "the file could not be read"
+            QMessageBox.warning(
+                self, "Timestamps not used",
+                f"{Path(path_str).name} was not applied: {reason}.\n\n"
+                f"Times stay in elapsed seconds (sample / {self.engine.sr:g} Hz)."
+            )
+            return
+
+        t_min, t_max = self.engine.get_time_range()
+        self.trace_view.start_time = float(self.engine.sample_to_time(view_sample))
+        self.trace_view._invalidate_cache()
+        self.trace_view._update_scrollbar_position()
+        self.trace_view._update_time_labels()
+        self.trace_view.update()
+
+        for dialog, samples in dialog_samples:
+            if hasattr(dialog, "on_engine_time_base_changed"):
+                # Dialogs with event tables re-sync bounds and tables.
+                dialog.on_engine_time_base_changed()
+            for spin, sample in zip((dialog.start_spin, dialog.end_spin), samples):
+                spin.blockSignals(True)
+                spin.setRange(t_min, t_max)
+                spin.setValue(float(self.engine.sample_to_time(sample)))
+                spin.blockSignals(False)
+
+        self._update_status(
+            f"Loaded timestamps from {Path(path_str).name}  —  display time "
+            f"{t_min:.3f}–{t_max:.3f} s (events and analysis windows are "
+            f"unchanged; they are stored as samples)"
+        )
+
+    def _all_data_dialogs(self) -> list:
+        """Every open dialog that depends on the current recording."""
+        out = []
+        for dialogs in (self._open_pac_dialogs, self._open_power_dialogs,
+                        self._open_ripple_dialogs, self._open_psd_dialogs,
+                        self._open_theta_cycle_dialogs, self._open_theta_dialogs,
+                        self._open_comodulogram_dialogs):
+            out.extend(dialogs)
+        return out
 
     # ------------------------------------------------------------------
     # Selection feedback
@@ -2678,19 +2608,28 @@ class MainWindow(QMainWindow):
         if selected:
             dialog.set_channel(selected[0])
 
-        start = self.trace_view.start_time
-        end = min(
-            self.engine.total_duration,
-            start + max(self.trace_view.window_duration, 1.0)
-        )
-        dialog.start_spin.setValue(start)
-        dialog.end_spin.setValue(end)
+        self._prefill_time_window(dialog)
 
         self._open_pac_dialogs.append(dialog)
         dialog.finished.connect(lambda _res, d=dialog: self._on_pac_dialog_closed(d))
         dialog.show()
         dialog.raise_()
         dialog.activateWindow()
+
+    def _prefill_time_window(self, dialog, min_duration: float = 1.0,
+                             multiple: float = 1.0) -> None:
+        """Start an analysis dialog on the window currently on screen.
+
+        Everything here is display time (timestamp seconds when
+        timestamps.npy is loaded, elapsed seconds otherwise), clamped to
+        the engine's valid display range -- not to total_duration, which
+        is elapsed seconds and is wrong as an upper bound once
+        timestamps are loaded."""
+        t_min, t_max = self.engine.get_time_range()
+        start = min(max(t_min, self.trace_view.start_time), t_max)
+        end = min(t_max, start + max(self.trace_view.window_duration * multiple, min_duration))
+        dialog.start_spin.setValue(start)
+        dialog.end_spin.setValue(end)
 
     def _on_pac_dialog_closed(self, dialog: PhaseAmplitudeDialog):
         if dialog in self._open_pac_dialogs:
@@ -2717,13 +2656,7 @@ class MainWindow(QMainWindow):
         if selected:
             dialog.set_channel(selected[0])
 
-        start = self.trace_view.start_time
-        end = min(
-            self.engine.total_duration,
-            start + max(self.trace_view.window_duration, 1.0)
-        )
-        dialog.start_spin.setValue(start)
-        dialog.end_spin.setValue(end)
+        self._prefill_time_window(dialog)
 
         self._open_comodulogram_dialogs.append(dialog)
         dialog.finished.connect(
@@ -2754,13 +2687,7 @@ class MainWindow(QMainWindow):
         probe_data = self._probes["probes"][self._current_probe_key]
         dialog = AmplitudePowerDialog(probe_data, self.engine, parent=self)
 
-        start = self.trace_view.start_time
-        end = min(
-            self.engine.total_duration,
-            start + max(self.trace_view.window_duration, 1.0)
-        )
-        dialog.start_spin.setValue(start)
-        dialog.end_spin.setValue(end)
+        self._prefill_time_window(dialog)
 
         self._open_power_dialogs.append(dialog)
         dialog.finished.connect(lambda _res, d=dialog: self._on_power_dialog_closed(d))
@@ -2786,13 +2713,7 @@ class MainWindow(QMainWindow):
 
         # Pre-fill the time range from the current trace view so the
         # analysis starts on the window you were just looking at.
-        start = self.trace_view.start_time
-        end = min(
-            self.engine.total_duration,
-            start + max(self.trace_view.window_duration, 1.0),
-        )
-        dialog.start_spin.setValue(start)
-        dialog.end_spin.setValue(end)
+        self._prefill_time_window(dialog)
 
         self._open_psd_dialogs.append(dialog)
         dialog.finished.connect(lambda _res, d=dialog: self._on_psd_closed(d))
@@ -2826,13 +2747,7 @@ class MainWindow(QMainWindow):
             initial_channels=selected, parent=self
         )
 
-        start = self.trace_view.start_time
-        end = min(
-            self.engine.total_duration,
-            start + max(self.trace_view.window_duration * 5, 5.0)
-        )
-        dialog.start_spin.setValue(start)
-        dialog.end_spin.setValue(end)
+        self._prefill_time_window(dialog, min_duration=5.0, multiple=5.0)
 
         self._open_ripple_dialogs.append(dialog)
         dialog.finished.connect(lambda _res, d=dialog: self._on_ripple_dialog_closed(d))

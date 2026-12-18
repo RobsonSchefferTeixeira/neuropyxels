@@ -253,11 +253,13 @@ class PsdDialog(QDialog):
         self.end_spin.setEnabled(not checked)
 
     def _sync_time_range_from_engine(self):
+        # Display time, same as the trace view (see core/timebase.py).
         if self.engine.data_loaded:
-            duration = float(self.engine.total_duration)
-            self.start_spin.setRange(0.0, duration)
-            self.end_spin.setRange(0.0, duration)
-            self.end_spin.setValue(min(10.0, duration))
+            t_min, t_max = self.engine.get_time_range()
+            self.start_spin.setRange(t_min, t_max)
+            self.end_spin.setRange(t_min, t_max)
+            self.start_spin.setValue(t_min)
+            self.end_spin.setValue(t_min + min(10.0, t_max - t_min))
 
     # ------------------------------------------------------------------
     # Compute
@@ -379,10 +381,11 @@ class PsdDialog(QDialog):
 
         if y_log:
             y = 10.0 * np.log10(psd_safe)
-            ylabel = "PSD (dB)"
+            # Data are unscaled ADC counts (see docs/conventions.md).
+            ylabel = "PSD (dB re 1 count\u00b2/Hz)"
         else:
             y = psd_safe
-            ylabel = "PSD"
+            ylabel = "PSD (count\u00b2/Hz)"
 
         # ---- Plot ----
         self.plot_widget.clear()
@@ -431,7 +434,7 @@ class PsdDialog(QDialog):
 
         # ---- Status line ----
         params: PsdParams = result["params"]
-        dur = result["end_time"] - result["start_time"]
+        dur = result.get("duration_s", result["end_time"] - result["start_time"])
         target_str = (
             f"target {params.target_sr:.0f} Hz"
             if params.target_sr is not None and params.target_sr > 0
@@ -444,6 +447,7 @@ class PsdDialog(QDialog):
             f"nperseg={params.nperseg}  noverlap={params.noverlap}  nfft={params.nfft}  |  "
             f"{dur:.2f}s  ({result['n_samples']} samples @ "
             f"{result['sample_rate']:.0f} Hz, {target_str})"
+            + (f"  |  WARNING: {result['decimation_note']}" if result.get("decimation_note") else "")
         )
 
     # ------------------------------------------------------------------
